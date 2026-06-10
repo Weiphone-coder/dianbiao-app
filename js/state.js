@@ -67,6 +67,8 @@ const initialState = {
   processingStatus: '',
   provider: 'DeepSeek',
   model: 'deepseek-v4-flash',
+  verifierProvider: '智谱AI',
+  verifierModel: 'glm-4v-plus',
   apiKeys: {},
   secretKeys: {},
   apiUrls: {},
@@ -74,6 +76,7 @@ const initialState = {
   sortField: '',
   sortDirection: 'asc',
   theme: 'light',
+  serverUrl: 'http://10.0.2.2:8000', // 默认后端地址（Android 模拟器中 10.0.2.2 = 宿主机 localhost）
 };
 
 const store = createStore(initialState);

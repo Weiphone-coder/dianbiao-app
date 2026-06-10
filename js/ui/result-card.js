@@ -25,10 +25,18 @@ export function renderResultCard(r, idx, callbacks = {}) {
   const voltage = r.current_voltage || '-';
   const hasError = confidence === '失败';
 
+  // 投票状态标记
+  let voteBadge = '';
+  if (r.voteConsistent === true) {
+    voteBadge = ' <span style="font-size:14px" title="双模型一致">✅</span>';
+  } else if (r.voteConsistent === false) {
+    voteBadge = ' <span style="font-size:14px" title="双模型不一致，需人工介入">⚠️</span>';
+  }
+
   return `<div class="result-item-wrapper" data-idx="${idx}">
     <div class="result-item" onclick="window._showResultDetail(${idx})">
       <div class="ri-header">
-        <span class="ri-title">📄 ${fileName}</span>
+        <span class="ri-title">📄 ${fileName}${voteBadge}</span>
         <span class="tag ${tagClass}">${confidence || '-'}</span>
       </div>
       <div class="ri-grid">
@@ -76,6 +84,59 @@ export function renderResultDetail(r, idx) {
     html += `<div class="detail-item"><div class="dl">${f.label}</div><div class="dv">${cls ? `<span class="tag ${cls}">${val}</span>` : val}</div></div>`;
   }
   html += `</div>`;
+
+  // 双模型投票摘要
+  if (r.voteSummary) {
+    const voteBg = r.voteConsistent === true ? '#e8f5e9' : r.voteConsistent === false ? '#fbe9e7' : '#f5f5f5';
+    const voteColor = r.voteConsistent === true ? 'var(--success)' : r.voteConsistent === false ? 'var(--danger)' : 'var(--text2)';
+    const voteIcon = r.voteConsistent === true ? '✅' : r.voteConsistent === false ? '⚠️' : 'ℹ️';
+    html += `<div style="margin-top:12px;padding:10px;background:${voteBg};border-radius:8px;font-size:13px;color:${voteColor}">
+      ${voteIcon} ${escapeHtml(r.voteSummary)}</div>`;
+  }
+
+  // 双模型逐字段对比
+  if (r.voteDetails && Object.keys(r.voteDetails).length > 0) {
+    html += `<div style="margin-top:12px;padding:10px;background:var(--bg);border-radius:8px;font-size:12px">
+      <div style="font-weight:600;margin-bottom:8px">🔍 双模型逐字段对比</div>`;
+    const fieldLabels = {
+      meter_number: '电表编号', current_ampere: '电流(A)', current_voltage: '电压(V)',
+      current_kwh: '电量(kWh)', manufacture_date: '生产日期', manufacturer: '厂家'
+    };
+    for (const [field, detail] of Object.entries(r.voteDetails)) {
+      if (!detail || detail.match === null) continue;
+      const icon = detail.match ? '✅' : '❌';
+      const label = fieldLabels[field] || field;
+      const pVal = detail.primary || '-';
+      const vVal = detail.verifier || '-';
+      html += `<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">
+        <span style="width:16px">${icon}</span>
+        <span style="width:70px;flex-shrink:0;color:var(--text2)">${label}</span>
+        <span style="flex:1;font-family:monospace">主: ${escapeHtml(pVal)}</span>
+        <span style="flex:1;font-family:monospace">副: ${escapeHtml(vVal)}</span>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+
+  // 服务端异常校验结果
+  if (r.validation) {
+    const v = r.validation;
+    const valBg = v.status === 'normal' ? '#e8f5e9' : v.status === 'abnormal' ? '#fbe9e7' : '#fff3e0';
+    const valIcon = v.status === 'normal' ? '✅' : v.status === 'abnormal' ? '🚨' : 'ℹ️';
+    html += `<div style="margin-top:12px;padding:10px;background:${valBg};border-radius:8px;font-size:13px">
+      ${valIcon} <strong>服务端校验: ${v.status === 'normal' ? '正常' : v.status === 'abnormal' ? '异常' : '未知'}</strong>`;
+
+    if (v.last_reading != null) {
+      html += `<div style="margin-top:4px;color:var(--text2)">上次读数: ${v.last_reading} kWh (${v.last_date || ''})</div>`;
+    }
+    if (v.reasons && v.reasons.length) {
+      html += `<div style="margin-top:4px;color:var(--danger)">${v.reasons.map(r => '• ' + escapeHtml(r)).join('<br>')}</div>`;
+    }
+    if (v.suggestion) {
+      html += `<div style="margin-top:4px;color:var(--text2)">💡 ${escapeHtml(v.suggestion)}</div>`;
+    }
+    html += `</div>`;
+  }
 
   // 原始观察
   if (r.raw_observations) {

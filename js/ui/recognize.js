@@ -11,9 +11,9 @@ import { showToast } from './toast.js';
 import { showModal, closeModal } from './modal.js';
 import { saveResults } from '../store.js';
 import { renderResultDetail, renderEditForm } from './result-card.js';
-import { callAI, buildMessages } from '../providers.js';
+import { callDualAI, buildMessages, validateMeterReading } from '../providers.js';
 import { compressImage, getBase64 } from '../image-utils.js';
-import { exportCSV, exportJSON, exportTXT } from '../export.js';
+import { exportCSV, exportJSON, exportTXT, appendToLocalExcel } from '../export.js';
 
 export function initRecognize() {
   initImageList();
@@ -89,58 +89,106 @@ async function startBatchRecognition() {
     return;
   }
 
+  // 获取校验模型配置
+  const verifierProvider = store.get('verifierProvider');
+  const verifierModel = store.get('verifierModel');
+
   store.set('isProcessing', true);
-  store.set('progress', { current: 0, total: images.length });
+  store.set('progress', { current: 0, total: images.length * 2 }); // 每个图片两个模型
   store.set('processingStatus', '准备中...');
 
   const startBtn = document.getElementById('startRecogBtn');
-  if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = '<span class="spinner"></span> 识别中...'; }
+  if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = '<span class="spinner"></span> 双模型识别中...'; }
 
   let success = 0;
+  let voteConsistentCount = 0;
   const results = store.get('results') || [];
   const promptEl = document.getElementById('settingsPromptEditor');
   const prompt = promptEl ? promptEl.value : DEFAULT_PROMPT;
 
   for (let i = 0; i < images.length; i++) {
     const img = images[i];
-    store.set('processingStatus', `正在识别 ${i + 1}/${images.length}: ${img.name}`);
-    store.set('progress', { current: i + 1, total: images.length });
+    store.set('processingStatus', `[${i + 1}/${images.length}] ${img.name} — 主模型识别中...`);
+    store.set('progress', { current: i * 2 + 1, total: images.length * 2 });
 
     try {
       // 压缩
       const compressed = await compressImage(img.dataUrl);
       const base64 = getBase64(compressed);
-
       const messages = buildMessages(base64, prompt);
-      const result = await callAI(
+
+      // 更新状态：副模型同步识别
+      store.set('processingStatus', `[${i + 1}/${images.length}] ${img.name} — 副模型校验中...`);
+      store.set('progress', { current: i * 2 + 2, total: images.length * 2 });
+
+      // 双模型并行调用
+      const dualResult = await callDualAI(
         messages,
         provider,
         store.get('model'),
+        verifierProvider,
+        verifierModel,
         store.get('apiKeys'),
         store.get('secretKeys'),
         store.get('apiUrls')
       );
 
-      // 构建结果记录
+      const primary = dualResult.primary;
+      const vote = dualResult.vote;
+
+      // 根据投票结果判定置信度
+      let confidence;
+      if (vote.consistent === true) {
+        confidence = '高';
+        voteConsistentCount++;
+      } else if (vote.consistent === false) {
+        confidence = '低';
+      } else {
+        // 副模型未参与
+        confidence = primary?.confidence || '中';
+      }
+
+      // 构建结果记录（含双模型数据）
       const record = {
         id: Date.now() + i,
         imageId: img.id,
         fileName: img.name,
         timestamp: new Date().toISOString(),
-        meter_number: result.meter_number || '',
-        current_ampere: result.current_ampere || '',
-        current_voltage: result.current_voltage || '',
-        current_kwh: result.current_kwh || '',
-        manufacture_date: result.manufacture_date || '',
-        manufacturer: result.manufacturer || '',
-        confidence: result.confidence || '中',
-        raw_observations: result.raw_observations || '',
+        meter_number: primary?.meter_number || '',
+        current_ampere: primary?.current_ampere || '',
+        current_voltage: primary?.current_voltage || '',
+        current_kwh: primary?.current_kwh || '',
+        manufacture_date: primary?.manufacture_date || '',
+        manufacturer: primary?.manufacturer || '',
+        confidence,
+        raw_observations: primary?.raw_observations || '',
         imageData: img.dataUrl,
+        // 双模型扩展字段
+        verifierResult: dualResult.verifier,
+        voteConsistent: vote.consistent,
+        voteSummary: vote.summary,
+        voteDetails: vote.details,
+        verifierProvider,
+        verifierModel,
       };
 
       results.unshift(record);
       store.set('results', [...results]);
       success++;
+
+      // 服务端异常校验
+      try {
+        const serverUrl = store.get('serverUrl');
+        if (serverUrl && record.meter_number) {
+          const validation = await validateMeterReading(record.meter_number, record.current_kwh, serverUrl);
+          if (validation) {
+            record.validation = validation;
+          }
+        }
+      } catch (e) { console.warn('服务端校验失败:', e); }
+
+      // 自动追加到本地 Excel
+      try { appendToLocalExcel(record); } catch (e) { console.warn('Excel追加失败:', e); }
     } catch (err) {
       console.error(`识别失败 [${img.name}]:`, err);
       const record = {
@@ -153,6 +201,9 @@ async function startBatchRecognition() {
         confidence: '失败',
         raw_observations: `识别失败: ${err.message}`,
         imageData: img.dataUrl,
+        verifierResult: null,
+        voteConsistent: null,
+        voteSummary: err.message,
       };
       results.unshift(record);
       store.set('results', [...results]);
@@ -160,15 +211,19 @@ async function startBatchRecognition() {
   }
 
   store.set('isProcessing', false);
-  store.set('processingStatus', `识别完成！成功: ${success}/${images.length}`);
-  store.set('progress', { current: images.length, total: images.length });
+  const voteInfo = verifierProvider ? ` | 双模型一致: ${voteConsistentCount}` : '';
+  store.set('processingStatus', `识别完成！成功: ${success}/${images.length}${voteInfo}`);
+  store.set('progress', { current: images.length * 2, total: images.length * 2 });
 
   if (startBtn) { startBtn.disabled = false; startBtn.innerHTML = '▶ 批量识别'; }
 
   // 持久化保存（含图片淘汰）
   saveResults();
 
-  showToast(`识别完成！成功 ${success}/${images.length}`);
+  const msg = verifierProvider
+    ? `完成 ${success}/${images.length} | 双模型一致 ${voteConsistentCount} 张`
+    : `识别完成！成功 ${success}/${images.length}`;
+  showToast(msg);
 }
 
 // ── 当前图片识别结果显示 ──
@@ -209,8 +264,16 @@ function updateCurrentResultDisplay() {
   }
 
   if (obs) {
+    const parts = [];
+    if (result.voteSummary) {
+      const voteIcon = result.voteConsistent === true ? '✅' : result.voteConsistent === false ? '⚠️' : 'ℹ️';
+      parts.push(voteIcon + ' ' + result.voteSummary);
+    }
     if (result.raw_observations) {
-      obs.textContent = '📝 ' + result.raw_observations;
+      parts.push('📝 ' + result.raw_observations);
+    }
+    if (parts.length) {
+      obs.innerHTML = parts.join('<br>');
       obs.style.display = '';
     } else {
       obs.style.display = 'none';

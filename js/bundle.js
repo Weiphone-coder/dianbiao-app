@@ -1,6 +1,6 @@
 // ============================================================
 //  bundle.js — 自动生成，请勿手动编辑
-//  生成时间: 2026-06-07T10:34:18.679Z
+//  生成时间: 2026-06-10T08:26:33.506Z
 // ============================================================
 
 (function() {
@@ -81,6 +81,8 @@ __mod['state.js'] = {};
     processingStatus: '',
     provider: 'DeepSeek',
     model: 'deepseek-v4-flash',
+    verifierProvider: '智谱AI',
+    verifierModel: 'glm-4v-plus',
     apiKeys: {},
     secretKeys: {},
     apiUrls: {},
@@ -88,6 +90,7 @@ __mod['state.js'] = {};
     sortField: '',
     sortDirection: 'asc',
     theme: 'light',
+    serverUrl: 'http://10.0.2.2:8000', // 默认后端地址（Android 模拟器中 10.0.2.2 = 宿主机 localhost）
   };
 
   const store = createStore(initialState);
@@ -112,6 +115,26 @@ __mod['config.js'] = {};
   const IMG_MAX_SIZE = 1024;
   const IMG_QUALITY = 0.7;
   const QUOTA_WARN_THRESHOLD = 4.5 * 1024 * 1024; // 4.5MB
+
+  // 双模型投票：副模型默认配置（当用户未手动配置时）
+  const VERIFIER_DEFAULTS = {
+    'DeepSeek':    { provider: '智谱AI', model: 'glm-4v-plus' },
+    '智谱AI':       { provider: '阿里云通义千问', model: 'qwen-vl-max' },
+    '阿里云通义千问': { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+    '百度文心':     { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+    'OpenAI兼容':  { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+  };
+
+  // 投票阈值
+  const VOTE_THRESHOLDS = {
+    meter_number: { type: 'exact' },                         // 必须完全一致
+    current_kwh: { type: 'percent', tolerance: 0.05 },       // ±5%
+    current_ampere: { type: 'percent', tolerance: 0.10 },    // ±10%
+    current_voltage: { type: 'percent', tolerance: 0.10 },   // ±10%
+    manufacturer: { type: 'fuzzy' },                          // 包含匹配
+    manufacture_date: { type: 'fuzzy' },                      // 包含匹配
+    confidence: { type: 'ignore' },                           // 不参与投票
+  };
 
   const FIELDS = [
     { label: '电表编号', key: 'meter_number' },
@@ -227,6 +250,8 @@ __mod['config.js'] = {};
   __mod['config.js'].IMG_MAX_SIZE = IMG_MAX_SIZE;
   __mod['config.js'].IMG_QUALITY = IMG_QUALITY;
   __mod['config.js'].QUOTA_WARN_THRESHOLD = QUOTA_WARN_THRESHOLD;
+  __mod['config.js'].VERIFIER_DEFAULTS = VERIFIER_DEFAULTS;
+  __mod['config.js'].VOTE_THRESHOLDS = VOTE_THRESHOLDS;
   __mod['config.js'].FIELDS = FIELDS;
   __mod['config.js'].SORT_OPTIONS = SORT_OPTIONS;
   __mod['config.js'].PROVIDERS = PROVIDERS;
@@ -257,6 +282,8 @@ __mod['store.js'] = {};
       if (saved.apiUrls) store.set('apiUrls', saved.apiUrls);
       if (saved.provider) store.set('provider', saved.provider);
       if (saved.model) store.set('model', saved.model);
+      if (saved.verifierProvider) store.set('verifierProvider', saved.verifierProvider);
+      if (saved.verifierModel) store.set('verifierModel', saved.verifierModel);
       return saved; // 返回原始数据供 prompt 读取
     } catch (e) {
       console.warn('loadSettings error:', e);
@@ -938,10 +965,18 @@ __mod['ui/result-card.js'] = {};
     const voltage = r.current_voltage || '-';
     const hasError = confidence === '失败';
 
+    // 投票状态标记
+    let voteBadge = '';
+    if (r.voteConsistent === true) {
+      voteBadge = ' <span style="font-size:14px" title="双模型一致">✅</span>';
+    } else if (r.voteConsistent === false) {
+      voteBadge = ' <span style="font-size:14px" title="双模型不一致，需人工介入">⚠️</span>';
+    }
+
     return `<div class="result-item-wrapper" data-idx="${idx}">
       <div class="result-item" onclick="window._showResultDetail(${idx})">
         <div class="ri-header">
-          <span class="ri-title">📄 ${fileName}</span>
+          <span class="ri-title">📄 ${fileName}${voteBadge}</span>
           <span class="tag ${tagClass}">${confidence || '-'}</span>
         </div>
         <div class="ri-grid">
@@ -989,6 +1024,59 @@ __mod['ui/result-card.js'] = {};
       html += `<div class="detail-item"><div class="dl">${f.label}</div><div class="dv">${cls ? `<span class="tag ${cls}">${val}</span>` : val}</div></div>`;
     }
     html += `</div>`;
+
+    // 双模型投票摘要
+    if (r.voteSummary) {
+      const voteBg = r.voteConsistent === true ? '#e8f5e9' : r.voteConsistent === false ? '#fbe9e7' : '#f5f5f5';
+      const voteColor = r.voteConsistent === true ? 'var(--success)' : r.voteConsistent === false ? 'var(--danger)' : 'var(--text2)';
+      const voteIcon = r.voteConsistent === true ? '✅' : r.voteConsistent === false ? '⚠️' : 'ℹ️';
+      html += `<div style="margin-top:12px;padding:10px;background:${voteBg};border-radius:8px;font-size:13px;color:${voteColor}">
+        ${voteIcon} ${escapeHtml(r.voteSummary)}</div>`;
+    }
+
+    // 双模型逐字段对比
+    if (r.voteDetails && Object.keys(r.voteDetails).length > 0) {
+      html += `<div style="margin-top:12px;padding:10px;background:var(--bg);border-radius:8px;font-size:12px">
+        <div style="font-weight:600;margin-bottom:8px">🔍 双模型逐字段对比</div>`;
+      const fieldLabels = {
+        meter_number: '电表编号', current_ampere: '电流(A)', current_voltage: '电压(V)',
+        current_kwh: '电量(kWh)', manufacture_date: '生产日期', manufacturer: '厂家'
+      };
+      for (const [field, detail] of Object.entries(r.voteDetails)) {
+        if (!detail || detail.match === null) continue;
+        const icon = detail.match ? '✅' : '❌';
+        const label = fieldLabels[field] || field;
+        const pVal = detail.primary || '-';
+        const vVal = detail.verifier || '-';
+        html += `<div style="display:flex;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)">
+          <span style="width:16px">${icon}</span>
+          <span style="width:70px;flex-shrink:0;color:var(--text2)">${label}</span>
+          <span style="flex:1;font-family:monospace">主: ${escapeHtml(pVal)}</span>
+          <span style="flex:1;font-family:monospace">副: ${escapeHtml(vVal)}</span>
+        </div>`;
+      }
+      html += `</div>`;
+    }
+
+    // 服务端异常校验结果
+    if (r.validation) {
+      const v = r.validation;
+      const valBg = v.status === 'normal' ? '#e8f5e9' : v.status === 'abnormal' ? '#fbe9e7' : '#fff3e0';
+      const valIcon = v.status === 'normal' ? '✅' : v.status === 'abnormal' ? '🚨' : 'ℹ️';
+      html += `<div style="margin-top:12px;padding:10px;background:${valBg};border-radius:8px;font-size:13px">
+        ${valIcon} <strong>服务端校验: ${v.status === 'normal' ? '正常' : v.status === 'abnormal' ? '异常' : '未知'}</strong>`;
+
+      if (v.last_reading != null) {
+        html += `<div style="margin-top:4px;color:var(--text2)">上次读数: ${v.last_reading} kWh (${v.last_date || ''})</div>`;
+      }
+      if (v.reasons && v.reasons.length) {
+        html += `<div style="margin-top:4px;color:var(--danger)">${v.reasons.map(r => '• ' + escapeHtml(r)).join('<br>')}</div>`;
+      }
+      if (v.suggestion) {
+        html += `<div style="margin-top:4px;color:var(--text2)">💡 ${escapeHtml(v.suggestion)}</div>`;
+      }
+      html += `</div>`;
+    }
 
     // 原始观察
     if (r.raw_observations) {
@@ -1077,7 +1165,7 @@ __mod['ui/result-card.js'] = {};
 __mod['providers.js'] = {};
 (function() {
   // imports
-  const { PROVIDERS, DEFAULT_PROMPT } = __mod['config.js'];
+  const { PROVIDERS, DEFAULT_PROMPT, VOTE_THRESHOLDS } = __mod['config.js'];
   const { getBase64 } = __mod['image-utils.js'];
   // ============================================================
   //  providers.js — 5 个 AI 提供商的 API 调用
@@ -1188,6 +1276,37 @@ __mod['providers.js'] = {};
   /**
    * 构建多模态消息
    */
+  /**
+   * 调用服务端异常校验 API
+   */
+  async function validateMeterReading(meterNumber, currentKwh, serverUrl) {
+    if (!serverUrl || !meterNumber) return null;
+    try {
+      const resp = await fetch(`${serverUrl}/api/validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ meter_number: meterNumber, current_kwh: parseFloat(currentKwh) }),
+      });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch (e) {
+      console.warn('校验API调用失败:', e.message);
+      return null;
+    }
+  }
+
+  /**
+   * 上传 Excel 到服务端
+   */
+  async function uploadExcelToServer(base64Data, filename, serverUrl) {
+    const resp = await fetch(`${serverUrl}/api/records/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ excel_data: base64Data, filename }),
+    });
+    return resp.json();
+  }
+
   function buildMessages(imageBase64, prompt) {
     return [{
       role: 'user',
@@ -1197,17 +1316,110 @@ __mod['providers.js'] = {};
       ],
     }];
   }
+
+  /**
+   * 双模型并行识别 + 投票
+   * @returns {{ primary: object, verifier: object|null, vote: object, final: object }}
+   */
+  async function callDualAI(messages, primaryProvider, primaryModel, verifierProvider, verifierModel, apiKeys, secretKeys, apiUrls) {
+    // 并行调用主模型
+    const primaryPromise = callAI(messages, primaryProvider, primaryModel, apiKeys, secretKeys, apiUrls);
+
+    // 副模型（如果配置了）
+    let verifierPromise = Promise.resolve(null);
+    const vKey = apiKeys[verifierProvider];
+    if (verifierProvider && verifierModel && vKey) {
+      verifierPromise = callAI(messages, verifierProvider, verifierModel, apiKeys, secretKeys, apiUrls);
+    }
+
+    const [primary, verifier] = await Promise.allSettled([primaryPromise, verifierPromise]);
+
+    const primaryResult = primary.status === 'fulfilled' ? primary.value : null;
+    const verifierResult = verifier.status === 'fulfilled' ? verifier.value : null;
+
+    // 投票
+    const vote = voteResults(primaryResult, verifierResult);
+
+    return {
+      primary: primaryResult,
+      verifier: verifierResult,
+      vote,
+      final: primaryResult, // 以主模型结果为准
+    };
+  }
+
+  /**
+   * 字段级投票对比
+   */
+  function voteResults(primary, verifier) {
+    if (!verifier) {
+      return { consistent: null, details: {}, summary: '仅主模型识别（副模型未配置或调用失败）' };
+    }
+    if (!primary) {
+      return { consistent: false, details: {}, summary: '主模型识别失败' };
+    }
+
+    const details = {};
+    let disagreeCount = 0;
+    const disagreeFields = [];
+
+    for (const [field, rule] of Object.entries(VOTE_THRESHOLDS)) {
+      const pVal = (primary[field] || '').toString().trim();
+      const vVal = (verifier[field] || '').toString().trim();
+
+      let match;
+      if (rule.type === 'ignore') {
+        match = null; // 不参与判定
+      } else if (rule.type === 'exact') {
+        match = pVal === vVal;
+      } else if (rule.type === 'percent') {
+        const pNum = parseFloat(pVal);
+        const vNum = parseFloat(vVal);
+        if (isNaN(pNum) && isNaN(vNum)) {
+          match = true; // 两者都为空
+        } else if (isNaN(pNum) || isNaN(vNum)) {
+          match = false;
+        } else {
+          const diff = Math.abs(pNum - vNum);
+          const avg = (Math.abs(pNum) + Math.abs(vNum)) / 2;
+          match = avg === 0 ? true : (diff / avg) <= rule.tolerance;
+        }
+      } else if (rule.type === 'fuzzy') {
+        match = pVal.includes(vVal) || vVal.includes(pVal) || pVal === vVal;
+      } else {
+        match = pVal === vVal;
+      }
+
+      details[field] = { primary: pVal, verifier: vVal, match };
+      if (match === false) {
+        disagreeCount++;
+        disagreeFields.push(field);
+      }
+    }
+
+    const consistent = disagreeCount === 0;
+    const summary = consistent
+      ? '双模型识别结果一致，置信度高'
+      : `${disagreeFields.length} 个字段不一致: ${disagreeFields.join('、')}`;
+
+    return { consistent, details, disagreeFields, summary };
+  }
   // exports
   __mod['providers.js'].callAI = callAI;
+  __mod['providers.js'].validateMeterReading = validateMeterReading;
+  __mod['providers.js'].uploadExcelToServer = uploadExcelToServer;
   __mod['providers.js'].buildMessages = buildMessages;
+  __mod['providers.js'].callDualAI = callDualAI;
 })();
 
 // ── export.js ──
 __mod['export.js'] = {};
 (function() {
   // ============================================================
-  //  export.js — CSV / JSON / TXT 导出
+  //  export.js — CSV / JSON / TXT / Excel 导出 + 本地存储
   // ============================================================
+
+  const EXCEL_KEY = 'meter_excel_data'; // localStorage key for Excel blob
 
   /**
    * 将结果数据转换为统一导出格式
@@ -1370,11 +1582,161 @@ __mod['export.js'] = {};
 
     return lines.join('\n');
   }
+
+  // ============================================================
+  //  Excel 本地存储（SheetJS / xlsx）
+  // ============================================================
+
+  /**
+   * 构建 Excel 工作簿（不存在时创建）
+   */
+  function getOrCreateWorkbook() {
+    let wb;
+    try {
+      const saved = localStorage.getItem(EXCEL_KEY);
+      if (saved) {
+        // xlsx 库通过 XLSX 全局变量访问（非模块环境下）
+        const XLSX = window.XLSX;
+        if (XLSX) {
+          wb = XLSX.read(saved, { type: 'base64' });
+          return wb;
+        }
+      }
+    } catch (e) { /* 解析失败则重建 */ }
+
+    // 创建新工作簿
+    const XLSX = window.XLSX;
+    if (!XLSX) return null;
+
+    const wsData = [
+      ['序号', '文件名', '电表编号',
+       '电流A(主模型)', '电压V(主模型)', '电量kWh(主模型)',
+       '电流A(副模型)', '电压V(副模型)', '电量kWh(副模型)',
+       '生产日期', '厂家', '置信度', '投票结果', '识别时间', '原始观察'],
+    ];
+    const ws = XLSX.utils.aoa_to_sheet(wsData);
+    wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, '电表识别记录');
+    return wb;
+  }
+
+  /**
+   * 保存工作簿到 localStorage
+   */
+  function saveWorkbook(wb) {
+    const XLSX = window.XLSX;
+    if (!XLSX || !wb) return;
+    try {
+      const base64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
+      localStorage.setItem(EXCEL_KEY, base64);
+    } catch (e) {
+      console.error('保存 Excel 失败:', e);
+    }
+  }
+
+  /**
+   * 追加一条识别记录到本地 Excel
+   */
+  function appendToLocalExcel(record) {
+    const XLSX = window.XLSX;
+    if (!XLSX) {
+      console.warn('XLSX 库未加载，跳过 Excel 追加');
+      return;
+    }
+
+    const wb = getOrCreateWorkbook();
+    if (!wb) return;
+
+    const ws = wb.Sheets['电表识别记录'] || wb.Sheets[wb.SheetNames[0]];
+    if (!ws) return;
+
+    // 转成数组找下一行
+    const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+    const nextRow = data.length + 1;
+
+    // 写入数据
+    const v = (val) => val != null ? String(val) : '';
+    const row = [
+      data.length,                                    // 序号
+      v(record.fileName),
+      v(record.meter_number),
+      v(record.current_ampere),                       // 主模型电流
+      v(record.current_voltage),                      // 主模型电压
+      v(record.current_kwh),                          // 主模型电量
+      v(record.verifierResult?.current_ampere),       // 副模型电流
+      v(record.verifierResult?.current_voltage),      // 副模型电压
+      v(record.verifierResult?.current_kwh),          // 副模型电量
+      v(record.manufacture_date),
+      v(record.manufacturer),
+      v(record.confidence),
+      record.voteConsistent === true ? '一致' : record.voteConsistent === false ? '不一致' : 'N/A',
+      record.timestamp ? new Date(record.timestamp).toLocaleString() : '',
+      v(record.raw_observations),
+    ];
+
+    XLSX.utils.sheet_add_aoa(ws, [row], { origin: `A${nextRow}` });
+    saveWorkbook(wb);
+  }
+
+  /**
+   * 导出本地 Excel 文件（触发下载）
+   */
+  function downloadLocalExcel() {
+    const XLSX = window.XLSX;
+    if (!XLSX) return;
+
+    const base64 = localStorage.getItem(EXCEL_KEY);
+    if (!base64) return;
+
+    const wb = XLSX.read(base64, { type: 'base64' });
+    const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+    const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+
+    const dateStr = new Date().toISOString().slice(0, 10);
+    triggerDownload(blob, `电表识别记录_${dateStr}.xlsx`);
+  }
+
+  /**
+   * 获取本地 Excel 的 base64 数据（用于上传）
+   */
+  function getLocalExcelBase64() {
+    const base64 = localStorage.getItem(EXCEL_KEY);
+    if (!base64) return null;
+    return base64;
+  }
+
+  /**
+   * 清空本地 Excel
+   */
+  function clearLocalExcel() {
+    localStorage.removeItem(EXCEL_KEY);
+  }
+
+  /**
+   * 获取 Excel 记录数
+   */
+  function getExcelRecordCount() {
+    const XLSX = window.XLSX;
+    if (!XLSX) return 0;
+    const base64 = localStorage.getItem(EXCEL_KEY);
+    if (!base64) return 0;
+    try {
+      const wb = XLSX.read(base64, { type: 'base64' });
+      const ws = wb.Sheets['电表识别记录'] || wb.Sheets[wb.SheetNames[0]];
+      const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+      return Math.max(0, data.length - 1); // 减去表头
+    } catch (e) { return 0; }
+  }
   // exports
   __mod['export.js'].exportCSV = exportCSV;
   __mod['export.js'].exportJSON = exportJSON;
   __mod['export.js'].exportTXT = exportTXT;
   __mod['export.js'].generateReport = generateReport;
+  __mod['export.js'].appendToLocalExcel = appendToLocalExcel;
+  __mod['export.js'].downloadLocalExcel = downloadLocalExcel;
+  __mod['export.js'].getLocalExcelBase64 = getLocalExcelBase64;
+  __mod['export.js'].clearLocalExcel = clearLocalExcel;
+  __mod['export.js'].getExcelRecordCount = getExcelRecordCount;
 })();
 
 // ── ui/recognize.js ──
@@ -1390,9 +1752,9 @@ __mod['ui/recognize.js'] = {};
   const { showModal, closeModal } = __mod['ui/modal.js'];
   const { saveResults } = __mod['store.js'];
   const { renderResultDetail, renderEditForm } = __mod['ui/result-card.js'];
-  const { callAI, buildMessages } = __mod['providers.js'];
+  const { callDualAI, buildMessages, validateMeterReading } = __mod['providers.js'];
   const { compressImage, getBase64 } = __mod['image-utils.js'];
-  const { exportCSV, exportJSON, exportTXT } = __mod['export.js'];
+  const { exportCSV, exportJSON, exportTXT, appendToLocalExcel } = __mod['export.js'];
   // ============================================================
   //  recognize.js — 图片页：缩略图列表 + 预览 + 模型选择 + 批量识别
   // ============================================================
@@ -1483,58 +1845,106 @@ __mod['ui/recognize.js'] = {};
       return;
     }
 
+    // 获取校验模型配置
+    const verifierProvider = store.get('verifierProvider');
+    const verifierModel = store.get('verifierModel');
+
     store.set('isProcessing', true);
-    store.set('progress', { current: 0, total: images.length });
+    store.set('progress', { current: 0, total: images.length * 2 }); // 每个图片两个模型
     store.set('processingStatus', '准备中...');
 
     const startBtn = document.getElementById('startRecogBtn');
-    if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = '<span class="spinner"></span> 识别中...'; }
+    if (startBtn) { startBtn.disabled = true; startBtn.innerHTML = '<span class="spinner"></span> 双模型识别中...'; }
 
     let success = 0;
+    let voteConsistentCount = 0;
     const results = store.get('results') || [];
     const promptEl = document.getElementById('settingsPromptEditor');
     const prompt = promptEl ? promptEl.value : DEFAULT_PROMPT;
 
     for (let i = 0; i < images.length; i++) {
       const img = images[i];
-      store.set('processingStatus', `正在识别 ${i + 1}/${images.length}: ${img.name}`);
-      store.set('progress', { current: i + 1, total: images.length });
+      store.set('processingStatus', `[${i + 1}/${images.length}] ${img.name} — 主模型识别中...`);
+      store.set('progress', { current: i * 2 + 1, total: images.length * 2 });
 
       try {
         // 压缩
         const compressed = await compressImage(img.dataUrl);
         const base64 = getBase64(compressed);
-
         const messages = buildMessages(base64, prompt);
-        const result = await callAI(
+
+        // 更新状态：副模型同步识别
+        store.set('processingStatus', `[${i + 1}/${images.length}] ${img.name} — 副模型校验中...`);
+        store.set('progress', { current: i * 2 + 2, total: images.length * 2 });
+
+        // 双模型并行调用
+        const dualResult = await callDualAI(
           messages,
           provider,
           store.get('model'),
+          verifierProvider,
+          verifierModel,
           store.get('apiKeys'),
           store.get('secretKeys'),
           store.get('apiUrls')
         );
 
-        // 构建结果记录
+        const primary = dualResult.primary;
+        const vote = dualResult.vote;
+
+        // 根据投票结果判定置信度
+        let confidence;
+        if (vote.consistent === true) {
+          confidence = '高';
+          voteConsistentCount++;
+        } else if (vote.consistent === false) {
+          confidence = '低';
+        } else {
+          // 副模型未参与
+          confidence = primary?.confidence || '中';
+        }
+
+        // 构建结果记录（含双模型数据）
         const record = {
           id: Date.now() + i,
           imageId: img.id,
           fileName: img.name,
           timestamp: new Date().toISOString(),
-          meter_number: result.meter_number || '',
-          current_ampere: result.current_ampere || '',
-          current_voltage: result.current_voltage || '',
-          current_kwh: result.current_kwh || '',
-          manufacture_date: result.manufacture_date || '',
-          manufacturer: result.manufacturer || '',
-          confidence: result.confidence || '中',
-          raw_observations: result.raw_observations || '',
+          meter_number: primary?.meter_number || '',
+          current_ampere: primary?.current_ampere || '',
+          current_voltage: primary?.current_voltage || '',
+          current_kwh: primary?.current_kwh || '',
+          manufacture_date: primary?.manufacture_date || '',
+          manufacturer: primary?.manufacturer || '',
+          confidence,
+          raw_observations: primary?.raw_observations || '',
           imageData: img.dataUrl,
+          // 双模型扩展字段
+          verifierResult: dualResult.verifier,
+          voteConsistent: vote.consistent,
+          voteSummary: vote.summary,
+          voteDetails: vote.details,
+          verifierProvider,
+          verifierModel,
         };
 
         results.unshift(record);
         store.set('results', [...results]);
         success++;
+
+        // 服务端异常校验
+        try {
+          const serverUrl = store.get('serverUrl');
+          if (serverUrl && record.meter_number) {
+            const validation = await validateMeterReading(record.meter_number, record.current_kwh, serverUrl);
+            if (validation) {
+              record.validation = validation;
+            }
+          }
+        } catch (e) { console.warn('服务端校验失败:', e); }
+
+        // 自动追加到本地 Excel
+        try { appendToLocalExcel(record); } catch (e) { console.warn('Excel追加失败:', e); }
       } catch (err) {
         console.error(`识别失败 [${img.name}]:`, err);
         const record = {
@@ -1547,6 +1957,9 @@ __mod['ui/recognize.js'] = {};
           confidence: '失败',
           raw_observations: `识别失败: ${err.message}`,
           imageData: img.dataUrl,
+          verifierResult: null,
+          voteConsistent: null,
+          voteSummary: err.message,
         };
         results.unshift(record);
         store.set('results', [...results]);
@@ -1554,15 +1967,19 @@ __mod['ui/recognize.js'] = {};
     }
 
     store.set('isProcessing', false);
-    store.set('processingStatus', `识别完成！成功: ${success}/${images.length}`);
-    store.set('progress', { current: images.length, total: images.length });
+    const voteInfo = verifierProvider ? ` | 双模型一致: ${voteConsistentCount}` : '';
+    store.set('processingStatus', `识别完成！成功: ${success}/${images.length}${voteInfo}`);
+    store.set('progress', { current: images.length * 2, total: images.length * 2 });
 
     if (startBtn) { startBtn.disabled = false; startBtn.innerHTML = '▶ 批量识别'; }
 
     // 持久化保存（含图片淘汰）
     saveResults();
 
-    showToast(`识别完成！成功 ${success}/${images.length}`);
+    const msg = verifierProvider
+      ? `完成 ${success}/${images.length} | 双模型一致 ${voteConsistentCount} 张`
+      : `识别完成！成功 ${success}/${images.length}`;
+    showToast(msg);
   }
 
   // ── 当前图片识别结果显示 ──
@@ -1603,8 +2020,16 @@ __mod['ui/recognize.js'] = {};
     }
 
     if (obs) {
+      const parts = [];
+      if (result.voteSummary) {
+        const voteIcon = result.voteConsistent === true ? '✅' : result.voteConsistent === false ? '⚠️' : 'ℹ️';
+        parts.push(voteIcon + ' ' + result.voteSummary);
+      }
       if (result.raw_observations) {
-        obs.textContent = '📝 ' + result.raw_observations;
+        parts.push('📝 ' + result.raw_observations);
+      }
+      if (parts.length) {
+        obs.innerHTML = parts.join('<br>');
         obs.style.display = '';
       } else {
         obs.style.display = 'none';
@@ -1697,7 +2122,7 @@ __mod['ui/results.js'] = {};
   const { showToast } = __mod['ui/toast.js'];
   const { showModal, closeModal } = __mod['ui/modal.js'];
   const { saveResults } = __mod['store.js'];
-  const { exportCSV, exportJSON, exportTXT } = __mod['export.js'];
+  const { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getLocalExcelBase64, clearLocalExcel, getExcelRecordCount } = __mod['export.js'];
   // ============================================================
   //  results.js — 结果页：搜索 + 排序 + 列表 + 编辑/删除/导出
   // ============================================================
@@ -1724,6 +2149,52 @@ __mod['ui/results.js'] = {};
       sortSelect.innerHTML = SORT_OPTIONS.map(o => `<option value="${o.value}">${o.label}</option>`).join('');
       sortSelect.addEventListener('change', () => {
         store.set('sortField', sortSelect.value);
+      });
+    }
+
+    // Excel 下载按钮
+    const excelBtn = document.getElementById('resultsExcelDownload');
+    if (excelBtn) {
+      excelBtn.addEventListener('click', () => {
+        const count = getExcelRecordCount();
+        if (count === 0) { showToast('暂无 Excel 数据'); return; }
+        downloadLocalExcel();
+        showToast(`已下载 Excel（${count} 条记录）`);
+      });
+    }
+
+    // 上传按钮
+    const uploadBtn = document.getElementById('resultsUpload');
+    if (uploadBtn) {
+      uploadBtn.addEventListener('click', () => {
+        const base64 = getLocalExcelBase64();
+        if (!base64) { showToast('暂无 Excel 数据可上传'); return; }
+        const serverUrl = store.get('serverUrl') || '';
+        if (!serverUrl) { showToast('请先在设置中配置服务器地址'); return; }
+
+        uploadBtn.disabled = true;
+        uploadBtn.textContent = '⏳ 上传中...';
+
+        fetch(`${serverUrl}/api/records/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ excel_data: base64, filename: '电表识别记录.xlsx' }),
+        })
+          .then(resp => resp.json())
+          .then(data => {
+            if (data.ok) {
+              showToast(`上传成功！${data.count || ''} 条记录已同步`);
+            } else {
+              showToast(`上传失败: ${data.error || '未知错误'}`);
+            }
+          })
+          .catch(err => {
+            showToast(`上传失败: ${err.message}`);
+          })
+          .finally(() => {
+            uploadBtn.disabled = false;
+            uploadBtn.textContent = '☁ 上传';
+          });
       });
     }
 
@@ -1899,8 +2370,9 @@ __mod['ui/settings.js'] = {};
 (function() {
   // imports
   const store = __mod['state.js'].default;
-  const { PROVIDERS, DEFAULT_PROMPT } = __mod['config.js'];
+  const { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS } = __mod['config.js'];
   const persistSettings = __mod['store.js'].saveSettings;
+  const { loadSettings } = __mod['store.js'];
   const { showToast } = __mod['ui/toast.js'];
   // ============================================================
   //  settings.js — 设置页：提供商/API Key/提示词
@@ -1913,6 +2385,7 @@ __mod['ui/settings.js'] = {};
   function initSettings() {
     populateProviderSelect();
     renderProviderFields();
+    renderVerifierFields();
     loadPrompt();
   }
 
@@ -1995,8 +2468,70 @@ __mod['ui/settings.js'] = {};
       if (promptEl && saved.prompt) {
         promptEl.value = saved.prompt;
       }
+      // 加载校验模型配置
+      const verifierProv = document.getElementById('settingsVerifierProvider');
+      if (verifierProv && saved.verifierProvider) {
+        verifierProv.value = saved.verifierProvider;
+        updateVerifierModelSelect();
+      }
     } catch (e) { /* ignore */ }
   }
+
+  // ── 校验模型配置 ──
+
+  function renderVerifierFields() {
+    const container = document.getElementById('verifierSettingsFields');
+    if (!container) return;
+
+    const verifierProvider = store.get('verifierProvider') || '智谱AI';
+    const verifierModel = store.get('verifierModel') || 'glm-4v-plus';
+    const names = Object.keys(PROVIDERS);
+
+    let html = `<div class="form-group">
+      <label>校验模型提供商</label>
+      <select id="settingsVerifierProvider" onchange="window._onVerifierProviderChange()">
+        ${names.map(n => `<option value="${n}" ${n === verifierProvider ? 'selected' : ''}>${n}</option>`).join('')}
+      </select>
+    </div>
+    <div class="form-group">
+      <label>校验模型版本</label>
+      <select id="settingsVerifierModel" onchange="window._onVerifierChange()">
+        ${PROVIDERS[verifierProvider].models.map(m => `<option value="${m}" ${m === verifierModel ? 'selected' : ''}>${m}</option>`).join('')}
+      </select>
+    </div>
+    <p style="font-size:11px;color:var(--text2);margin-top:4px">校验模型与主模型并行识别，结果对比投票。建议选择不同提供商以获得独立判断。</p>`;
+
+    container.innerHTML = html;
+  }
+
+  function updateVerifierModelSelect() {
+    const providerEl = document.getElementById('settingsVerifierProvider');
+    const modelEl = document.getElementById('settingsVerifierModel');
+    if (!providerEl || !modelEl) return;
+    const provider = providerEl.value;
+    const models = PROVIDERS[provider]?.models || [];
+    const currentModel = store.get('verifierModel');
+    modelEl.innerHTML = models.map(m => `<option value="${m}" ${m === currentModel ? 'selected' : ''}>${m}</option>`).join('');
+  }
+
+  window._onVerifierProviderChange = function () {
+    const providerEl = document.getElementById('settingsVerifierProvider');
+    const provider = providerEl.value;
+    store.set('verifierProvider', provider);
+    // 自动选默认模型
+    const defaultModel = PROVIDERS[provider]?.defaultModel || '';
+    store.set('verifierModel', defaultModel);
+    updateVerifierModelSelect();
+    persistAll();
+  };
+
+  window._onVerifierChange = function () {
+    const modelEl = document.getElementById('settingsVerifierModel');
+    if (modelEl) {
+      store.set('verifierModel', modelEl.value);
+      persistAll();
+    }
+  };
 
   // ── 窗口回调 ──
 
@@ -2051,6 +2586,27 @@ __mod['ui/settings.js'] = {};
     const promptEl = document.getElementById('settingsPromptEditor');
     persistSettings(promptEl ? promptEl.value : DEFAULT_PROMPT);
   }
+
+  // enhanced save to include verifier settings
+  const _origPersistAll = persistAll;
+  persistAll = function () {
+    const promptEl = document.getElementById('settingsPromptEditor');
+    const data = {
+      apiKeys: store.get('apiKeys'),
+      secretKeys: store.get('secretKeys'),
+      apiUrls: store.get('apiUrls'),
+      provider: store.get('provider'),
+      model: store.get('model'),
+      verifierProvider: store.get('verifierProvider'),
+      verifierModel: store.get('verifierModel'),
+      prompt: promptEl ? promptEl.value : DEFAULT_PROMPT,
+    };
+    try {
+      localStorage.setItem('meterSettings', JSON.stringify(data));
+    } catch (e) {
+      console.error('persistAll error:', e);
+    }
+  };
 
   function escapeHtml(s) {
     return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');

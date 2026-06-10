@@ -13,6 +13,26 @@ export const IMG_MAX_SIZE = 1024;
 export const IMG_QUALITY = 0.7;
 export const QUOTA_WARN_THRESHOLD = 4.5 * 1024 * 1024; // 4.5MB
 
+// 双模型投票：副模型默认配置（当用户未手动配置时）
+export const VERIFIER_DEFAULTS = {
+  'DeepSeek':    { provider: '智谱AI', model: 'glm-4v-plus' },
+  '智谱AI':       { provider: '阿里云通义千问', model: 'qwen-vl-max' },
+  '阿里云通义千问': { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+  '百度文心':     { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+  'OpenAI兼容':  { provider: 'DeepSeek', model: 'deepseek-v4-flash' },
+};
+
+// 投票阈值
+export const VOTE_THRESHOLDS = {
+  meter_number: { type: 'exact' },                         // 必须完全一致
+  current_kwh: { type: 'percent', tolerance: 0.05 },       // ±5%
+  current_ampere: { type: 'percent', tolerance: 0.10 },    // ±10%
+  current_voltage: { type: 'percent', tolerance: 0.10 },   // ±10%
+  manufacturer: { type: 'fuzzy' },                          // 包含匹配
+  manufacture_date: { type: 'fuzzy' },                      // 包含匹配
+  confidence: { type: 'ignore' },                           // 不参与投票
+};
+
 export const FIELDS = [
   { label: '电表编号', key: 'meter_number' },
   { label: '电流(A)', key: 'current_ampere' },

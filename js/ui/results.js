@@ -8,7 +8,7 @@ import { renderResultCard, renderResultDetail, renderEditForm, renderExportModal
 import { showToast } from './toast.js';
 import { showModal, closeModal } from './modal.js';
 import { saveResults } from '../store.js';
-import { exportCSV, exportJSON, exportTXT } from '../export.js';
+import { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getLocalExcelBase64, clearLocalExcel, getExcelRecordCount } from '../export.js';
 
 export function initResults() {
   // 搜索输入
@@ -25,6 +25,52 @@ export function initResults() {
     sortSelect.innerHTML = SORT_OPTIONS.map(o => `<option value="${o.value}">${o.label}</option>`).join('');
     sortSelect.addEventListener('change', () => {
       store.set('sortField', sortSelect.value);
+    });
+  }
+
+  // Excel 下载按钮
+  const excelBtn = document.getElementById('resultsExcelDownload');
+  if (excelBtn) {
+    excelBtn.addEventListener('click', () => {
+      const count = getExcelRecordCount();
+      if (count === 0) { showToast('暂无 Excel 数据'); return; }
+      downloadLocalExcel();
+      showToast(`已下载 Excel（${count} 条记录）`);
+    });
+  }
+
+  // 上传按钮
+  const uploadBtn = document.getElementById('resultsUpload');
+  if (uploadBtn) {
+    uploadBtn.addEventListener('click', () => {
+      const base64 = getLocalExcelBase64();
+      if (!base64) { showToast('暂无 Excel 数据可上传'); return; }
+      const serverUrl = store.get('serverUrl') || '';
+      if (!serverUrl) { showToast('请先在设置中配置服务器地址'); return; }
+
+      uploadBtn.disabled = true;
+      uploadBtn.textContent = '⏳ 上传中...';
+
+      fetch(`${serverUrl}/api/records/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ excel_data: base64, filename: '电表识别记录.xlsx' }),
+      })
+        .then(resp => resp.json())
+        .then(data => {
+          if (data.ok) {
+            showToast(`上传成功！${data.count || ''} 条记录已同步`);
+          } else {
+            showToast(`上传失败: ${data.error || '未知错误'}`);
+          }
+        })
+        .catch(err => {
+          showToast(`上传失败: ${err.message}`);
+        })
+        .finally(() => {
+          uploadBtn.disabled = false;
+          uploadBtn.textContent = '☁ 上传';
+        });
     });
   }
 

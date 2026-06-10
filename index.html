@@ -228,6 +228,8 @@
         <span style="font-weight:600;flex-shrink:0">记录 (<span id="resultCount">0</span>)</span>
         <select class="inline-select" id="resultsSort" style="flex:1;min-width:80px"></select>
         <button class="btn btn-outline btn-sm" id="resultsExport">📤 导出</button>
+        <button class="btn btn-outline btn-sm" id="resultsExcelDownload">📥 Excel</button>
+        <button class="btn btn-primary btn-sm" id="resultsUpload">☁ 上传</button>
         <button class="btn btn-danger btn-sm" id="resultsClear">清空</button>
       </div>
     </div>
@@ -255,6 +257,11 @@
         <select id="settingsProviderSelect"></select>
       </div>
       <div id="providerSettingsFields"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">🔍 校验模型（双模型投票）</div>
+      <div id="verifierSettingsFields"></div>
     </div>
 
     <div class="card">
@@ -310,6 +317,7 @@
 
 
 <!-- ===== Scripts ===== -->
+<script src="node_modules/xlsx/dist/xlsx.full.min.js"></script>
 <script src="js/bundle.js"></script>
 </body>
 </html>

@@ -1,6 +1,8 @@
 // ============================================================
-//  export.js — CSV / JSON / TXT 导出
+//  export.js — CSV / JSON / TXT / Excel 导出 + 本地存储
 // ============================================================
+
+const EXCEL_KEY = 'meter_excel_data'; // localStorage key for Excel blob
 
 /**
  * 将结果数据转换为统一导出格式
@@ -162,4 +164,149 @@ export function generateReport(results, providerInfo = {}) {
   }
 
   return lines.join('\n');
+}
+
+// ============================================================
+//  Excel 本地存储（SheetJS / xlsx）
+// ============================================================
+
+/**
+ * 构建 Excel 工作簿（不存在时创建）
+ */
+function getOrCreateWorkbook() {
+  let wb;
+  try {
+    const saved = localStorage.getItem(EXCEL_KEY);
+    if (saved) {
+      // xlsx 库通过 XLSX 全局变量访问（非模块环境下）
+      const XLSX = window.XLSX;
+      if (XLSX) {
+        wb = XLSX.read(saved, { type: 'base64' });
+        return wb;
+      }
+    }
+  } catch (e) { /* 解析失败则重建 */ }
+
+  // 创建新工作簿
+  const XLSX = window.XLSX;
+  if (!XLSX) return null;
+
+  const wsData = [
+    ['序号', '文件名', '电表编号',
+     '电流A(主模型)', '电压V(主模型)', '电量kWh(主模型)',
+     '电流A(副模型)', '电压V(副模型)', '电量kWh(副模型)',
+     '生产日期', '厂家', '置信度', '投票结果', '识别时间', '原始观察'],
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(wsData);
+  wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, '电表识别记录');
+  return wb;
+}
+
+/**
+ * 保存工作簿到 localStorage
+ */
+function saveWorkbook(wb) {
+  const XLSX = window.XLSX;
+  if (!XLSX || !wb) return;
+  try {
+    const base64 = XLSX.write(wb, { type: 'base64', bookType: 'xlsx' });
+    localStorage.setItem(EXCEL_KEY, base64);
+  } catch (e) {
+    console.error('保存 Excel 失败:', e);
+  }
+}
+
+/**
+ * 追加一条识别记录到本地 Excel
+ */
+export function appendToLocalExcel(record) {
+  const XLSX = window.XLSX;
+  if (!XLSX) {
+    console.warn('XLSX 库未加载，跳过 Excel 追加');
+    return;
+  }
+
+  const wb = getOrCreateWorkbook();
+  if (!wb) return;
+
+  const ws = wb.Sheets['电表识别记录'] || wb.Sheets[wb.SheetNames[0]];
+  if (!ws) return;
+
+  // 转成数组找下一行
+  const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+  const nextRow = data.length + 1;
+
+  // 写入数据
+  const v = (val) => val != null ? String(val) : '';
+  const row = [
+    data.length,                                    // 序号
+    v(record.fileName),
+    v(record.meter_number),
+    v(record.current_ampere),                       // 主模型电流
+    v(record.current_voltage),                      // 主模型电压
+    v(record.current_kwh),                          // 主模型电量
+    v(record.verifierResult?.current_ampere),       // 副模型电流
+    v(record.verifierResult?.current_voltage),      // 副模型电压
+    v(record.verifierResult?.current_kwh),          // 副模型电量
+    v(record.manufacture_date),
+    v(record.manufacturer),
+    v(record.confidence),
+    record.voteConsistent === true ? '一致' : record.voteConsistent === false ? '不一致' : 'N/A',
+    record.timestamp ? new Date(record.timestamp).toLocaleString() : '',
+    v(record.raw_observations),
+  ];
+
+  XLSX.utils.sheet_add_aoa(ws, [row], { origin: `A${nextRow}` });
+  saveWorkbook(wb);
+}
+
+/**
+ * 导出本地 Excel 文件（触发下载）
+ */
+export function downloadLocalExcel() {
+  const XLSX = window.XLSX;
+  if (!XLSX) return;
+
+  const base64 = localStorage.getItem(EXCEL_KEY);
+  if (!base64) return;
+
+  const wb = XLSX.read(base64, { type: 'base64' });
+  const out = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+  const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  triggerDownload(blob, `电表识别记录_${dateStr}.xlsx`);
+}
+
+/**
+ * 获取本地 Excel 的 base64 数据（用于上传）
+ */
+export function getLocalExcelBase64() {
+  const base64 = localStorage.getItem(EXCEL_KEY);
+  if (!base64) return null;
+  return base64;
+}
+
+/**
+ * 清空本地 Excel
+ */
+export function clearLocalExcel() {
+  localStorage.removeItem(EXCEL_KEY);
+}
+
+/**
+ * 获取 Excel 记录数
+ */
+export function getExcelRecordCount() {
+  const XLSX = window.XLSX;
+  if (!XLSX) return 0;
+  const base64 = localStorage.getItem(EXCEL_KEY);
+  if (!base64) return 0;
+  try {
+    const wb = XLSX.read(base64, { type: 'base64' });
+    const ws = wb.Sheets['电表识别记录'] || wb.Sheets[wb.SheetNames[0]];
+    const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+    return Math.max(0, data.length - 1); // 减去表头
+  } catch (e) { return 0; }
 }

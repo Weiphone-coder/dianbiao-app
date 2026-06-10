@@ -17,6 +17,8 @@ export function loadSettings() {
     if (saved.apiUrls) store.set('apiUrls', saved.apiUrls);
     if (saved.provider) store.set('provider', saved.provider);
     if (saved.model) store.set('model', saved.model);
+    if (saved.verifierProvider) store.set('verifierProvider', saved.verifierProvider);
+    if (saved.verifierModel) store.set('verifierModel', saved.verifierModel);
     return saved; // 返回原始数据供 prompt 读取
   } catch (e) {
     console.warn('loadSettings error:', e);

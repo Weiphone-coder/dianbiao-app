@@ -3,13 +3,14 @@
 // ============================================================
 
 import store from '../state.js';
-import { PROVIDERS, DEFAULT_PROMPT } from '../config.js';
-import { saveSettings as persistSettings } from '../store.js';
+import { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS } from '../config.js';
+import { saveSettings as persistSettings, loadSettings } from '../store.js';
 import { showToast } from './toast.js';
 
 export function initSettings() {
   populateProviderSelect();
   renderProviderFields();
+  renderVerifierFields();
   loadPrompt();
 }
 
@@ -92,8 +93,70 @@ function loadPrompt() {
     if (promptEl && saved.prompt) {
       promptEl.value = saved.prompt;
     }
+    // 加载校验模型配置
+    const verifierProv = document.getElementById('settingsVerifierProvider');
+    if (verifierProv && saved.verifierProvider) {
+      verifierProv.value = saved.verifierProvider;
+      updateVerifierModelSelect();
+    }
   } catch (e) { /* ignore */ }
 }
+
+// ── 校验模型配置 ──
+
+function renderVerifierFields() {
+  const container = document.getElementById('verifierSettingsFields');
+  if (!container) return;
+
+  const verifierProvider = store.get('verifierProvider') || '智谱AI';
+  const verifierModel = store.get('verifierModel') || 'glm-4v-plus';
+  const names = Object.keys(PROVIDERS);
+
+  let html = `<div class="form-group">
+    <label>校验模型提供商</label>
+    <select id="settingsVerifierProvider" onchange="window._onVerifierProviderChange()">
+      ${names.map(n => `<option value="${n}" ${n === verifierProvider ? 'selected' : ''}>${n}</option>`).join('')}
+    </select>
+  </div>
+  <div class="form-group">
+    <label>校验模型版本</label>
+    <select id="settingsVerifierModel" onchange="window._onVerifierChange()">
+      ${PROVIDERS[verifierProvider].models.map(m => `<option value="${m}" ${m === verifierModel ? 'selected' : ''}>${m}</option>`).join('')}
+    </select>
+  </div>
+  <p style="font-size:11px;color:var(--text2);margin-top:4px">校验模型与主模型并行识别，结果对比投票。建议选择不同提供商以获得独立判断。</p>`;
+
+  container.innerHTML = html;
+}
+
+function updateVerifierModelSelect() {
+  const providerEl = document.getElementById('settingsVerifierProvider');
+  const modelEl = document.getElementById('settingsVerifierModel');
+  if (!providerEl || !modelEl) return;
+  const provider = providerEl.value;
+  const models = PROVIDERS[provider]?.models || [];
+  const currentModel = store.get('verifierModel');
+  modelEl.innerHTML = models.map(m => `<option value="${m}" ${m === currentModel ? 'selected' : ''}>${m}</option>`).join('');
+}
+
+window._onVerifierProviderChange = function () {
+  const providerEl = document.getElementById('settingsVerifierProvider');
+  const provider = providerEl.value;
+  store.set('verifierProvider', provider);
+  // 自动选默认模型
+  const defaultModel = PROVIDERS[provider]?.defaultModel || '';
+  store.set('verifierModel', defaultModel);
+  updateVerifierModelSelect();
+  persistAll();
+};
+
+window._onVerifierChange = function () {
+  const modelEl = document.getElementById('settingsVerifierModel');
+  if (modelEl) {
+    store.set('verifierModel', modelEl.value);
+    persistAll();
+  }
+};
 
 // ── 窗口回调 ──
 
@@ -148,6 +211,27 @@ function persistAll() {
   const promptEl = document.getElementById('settingsPromptEditor');
   persistSettings(promptEl ? promptEl.value : DEFAULT_PROMPT);
 }
+
+// enhanced save to include verifier settings
+const _origPersistAll = persistAll;
+persistAll = function () {
+  const promptEl = document.getElementById('settingsPromptEditor');
+  const data = {
+    apiKeys: store.get('apiKeys'),
+    secretKeys: store.get('secretKeys'),
+    apiUrls: store.get('apiUrls'),
+    provider: store.get('provider'),
+    model: store.get('model'),
+    verifierProvider: store.get('verifierProvider'),
+    verifierModel: store.get('verifierModel'),
+    prompt: promptEl ? promptEl.value : DEFAULT_PROMPT,
+  };
+  try {
+    localStorage.setItem('meterSettings', JSON.stringify(data));
+  } catch (e) {
+    console.error('persistAll error:', e);
+  }
+};
 
 function escapeHtml(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
