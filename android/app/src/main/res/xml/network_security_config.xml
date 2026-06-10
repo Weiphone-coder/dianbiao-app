@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 开发阶段：允许所有明� HTTP（AI API 调用仍走 HTTPS 不受影响） -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

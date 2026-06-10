@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 电表图标：圆形表盘 + 指针 + 闪电 -->
+    <!-- 外圆 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,18c19.88,0 36,16.12 36,36s-16.12,36 -36,36S18,73.88 18,54 34.12,18 54,18z" />
+    <!-- 内圆 -->
+    <path
+        android:fillColor="#1a73e8"
+        android:pathData="M54,24c16.57,0 30,13.43 30,30s-13.43,30 -30,30S24,70.57 24,54 37.43,24 54,24z" />
+    <!-- 闪电符号 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50,32l-8,24h6l-2,20 16,-26h-7l3,-18z" />
+</vector>

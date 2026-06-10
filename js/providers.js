@@ -1,0 +1,119 @@
+// ============================================================
+//  providers.js — 5 个 AI 提供商的 API 调用
+// ============================================================
+
+import { PROVIDERS, DEFAULT_PROMPT } from './config.js';
+import { getBase64 } from './image-utils.js';
+
+/**
+ * 主入口：调用 AI 识别
+ */
+export async function callAI(messages, provider, model, apiKeys, secretKeys, apiUrls) {
+  const p = PROVIDERS[provider];
+  if (!p) throw new Error(`不支持的提供商: ${provider}`);
+
+  const apiKey = apiKeys[provider] || '';
+  if (!apiKey) throw new Error('请先在设置中配置API Key');
+
+  // 百度文心特殊处理
+  if (provider === '百度文心') {
+    return callBaidu(messages, model, apiKey, secretKeys[provider] || '');
+  }
+
+  // 标准 OpenAI 兼容接口
+  const url = apiUrls[provider] || p.apiUrl;
+  return callOpenAICompat(url, apiKey, model, messages);
+}
+
+async function callOpenAICompat(url, apiKey, model, messages) {
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: messages[0].content }] }),
+  });
+  return handleResponse(resp);
+}
+
+async function callBaidu(messages, model, apiKey, secretKey) {
+  if (!secretKey) throw new Error('百度文心需要同时配置API Key和Secret Key');
+
+  // 获取 access token
+  const tokenResp = await fetch(
+    `https://aip.baidubce.com/oauth/2.0/token?grant_type=client_credentials&client_id=${apiKey}&client_secret=${secretKey}`,
+    { method: 'POST' }
+  );
+  const tokenData = await tokenResp.json();
+  const accessToken = tokenData.access_token;
+  if (!accessToken) throw new Error('获取百度access_token失败');
+
+  const url = `https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/${model}?access_token=${accessToken}`;
+
+  // 百度格式：text + image_base64 分开
+  const content = messages[0].content;
+  // 重新组装为百度格式
+  const baiduContent = [];
+  for (const part of content) {
+    if (part.type === 'text') {
+      baiduContent.push({ type: 'text', text: part.text });
+    } else if (part.type === 'image_url') {
+      const base64 = typeof part.image_url.url === 'string' && part.image_url.url.includes('base64,')
+        ? part.image_url.url.split('base64,')[1]
+        : part.image_url.url;
+      baiduContent.push({ type: 'image_base64', image_base64: base64 });
+    }
+  }
+
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: baiduContent }] }),
+  });
+  return handleResponse(resp);
+}
+
+async function handleResponse(resp) {
+  const text = await resp.text();
+  if (!resp.ok) throw new Error(`API错误 (HTTP ${resp.status}): ${text.slice(0, 200)}`);
+
+  let data;
+  try { data = JSON.parse(text); } catch (e) { throw new Error(`响应解析失败: ${text.slice(0, 200)}`); }
+
+  let content = '';
+  if (data.choices && data.choices[0]?.message?.content) {
+    content = data.choices[0].message.content;
+  } else if (data.result) {
+    content = data.result;
+  }
+
+  if (!content) throw new Error(`API返回格式异常: ${JSON.stringify(data).slice(0, 200)}`);
+
+  // 提取 JSON
+  let json = content;
+  if (json.includes('```json')) {
+    json = json.split('```json')[1].split('```')[0].trim();
+  } else if (json.includes('```')) {
+    json = json.split('```')[1].split('```')[0].trim();
+  }
+
+  try {
+    return JSON.parse(json);
+  } catch (e) {
+    throw new Error(`JSON解析失败: ${e.message}`);
+  }
+}
+
+/**
+ * 构建多模态消息
+ */
+export function buildMessages(imageBase64, prompt) {
+  return [{
+    role: 'user',
+    content: [
+      { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${imageBase64}` } },
+      { type: 'text', text: prompt || DEFAULT_PROMPT },
+    ],
+  }];
+}

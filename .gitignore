@@ -1,0 +1,16 @@
+.idea/
+*.apk
+*.idsig
+*.log
+node_modules/
+dist/
+.gradle/
+android/app/build/
+android/app/src/main/assets/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+nitron-release.keystore
+# 截图和临时图片
+android/*.png
+android/*.jpg

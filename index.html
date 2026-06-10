@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<meta name="theme-color" content="#1a73e8">
+<title>电表智能识别 v3.0</title>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<!-- ===== Header ===== -->
+<header class="header">
+  <h1>⚡ 电表识别</h1>
+  <div class="header-actions">
+    <button onclick="window._toggleTheme()" id="themeBtn" aria-label="切换主题">🌓</button>
+    <button onclick="window._clearCurrent()" aria-label="清空当前">🗑</button>
+  </div>
+</header>
+
+<!-- ===== Main Content ===== -->
+<main id="mainContent">
+
+  <!-- ===== Page: 图片（识别） ===== -->
+  <div class="page active" id="pageImages">
+    <!-- 缩略图列表 -->
+    <div class="thumb-strip" id="thumbStrip"></div>
+    <input type="file" id="thumbFileInput" accept="image/*" multiple style="display:none" onchange="handleImageSelect(event)">
+
+    <!-- 图片预览 -->
+    <div class="image-area" id="imageArea">
+      <div class="image-placeholder" id="placeholder">
+        <span class="icon">📷</span>
+        <strong>点击 + 添加图片</strong>
+        <span class="hint">支持批量选择 | 拍照或从相册选取</span>
+      </div>
+      <img id="previewImg" style="display:none" alt="预览">
+    </div>
+
+    <!-- 预览导航 -->
+    <div class="preview-nav">
+      <button id="prevBtn" disabled>◀ 上一张</button>
+      <span class="pos-label" id="posLabel">0 / 0</span>
+      <button id="nextBtn" disabled>下一张 ▶</button>
+    </div>
+
+    <!-- 文件处理桥接：内联脚本 -->
+    <script>
+      window._pendingFiles = [];
+      window._dbg = [];
+      window._dbgMax = 200;
+
+      // 保底函数 — 模块加载前也可用
+      window._toggleTheme = function() {
+        document.body.classList.toggle('dark');
+        var isDark = document.body.classList.contains('dark');
+        localStorage.setItem('_meter_theme', isDark ? 'dark' : 'light');
+      };
+      window._clearCurrent = function() {
+        window._pendingFiles = [];
+      };
+
+      // v1.0 兼容：通过 .click() 触发隐藏的 file input
+      window._triggerCamera = function() {
+        try {
+          _log('BTN', '拍照按钮点击');
+          var el = document.getElementById('cameraInput');
+          if (!el) { _log('ERROR', 'cameraInput 为 null'); return; }
+          _log('BTN', 'cameraInput 已找到, type=' + el.type + ' display=' + el.style.display);
+          el.click();
+          _log('BTN', 'cameraInput.click() 已调用, 等待 onchange...');
+        } catch(e) {
+          _log('ERROR', 'triggerCamera 异常: ' + (e.message||e));
+        }
+      };
+      window._triggerGallery = function() {
+        try {
+          _log('BTN', '相册按钮点击');
+          var el = document.getElementById('galleryInput');
+          if (!el) { _log('ERROR', 'galleryInput 为 null'); return; }
+          _log('BTN', 'galleryInput 已找到, type=' + el.type + ' display=' + el.style.display);
+          el.click();
+          _log('BTN', 'galleryInput.click() 已调用, 等待 onchange...');
+        } catch(e) {
+          _log('ERROR', 'triggerGallery 异常: ' + (e.message||e));
+        }
+      };
+
+      function _log(tag, msg) {
+        var entry = '[' + new Date().toISOString().slice(11,23) + '] [' + tag + '] ' + msg;
+        console.log(entry);
+        window._dbg.push(entry);
+        if (window._dbg.length > window._dbgMax) window._dbg.shift();
+        try {
+          var saved = JSON.parse(localStorage.getItem('_meter_debug') || '[]');
+          saved.push(entry);
+          if (saved.length > 500) saved = saved.slice(-500);
+          localStorage.setItem('_meter_debug', JSON.stringify(saved));
+        } catch(e) {}
+      }
+
+      _log('INIT', '页面加载, UA=' + navigator.userAgent.slice(0,80));
+
+      // DOM 自检：延迟到 DOM 完全加载后
+      setTimeout(function selfCheck() {
+        var ids = ['cameraInput','galleryInput','previewImg','thumbStrip','startRecogBtn'];
+        var missing = [];
+        for (var i = 0; i < ids.length; i++) {
+          if (!document.getElementById(ids[i])) missing.push(ids[i]);
+        }
+        if (missing.length) _log('SELFCHECK', '缺失元素: ' + missing.join(', '));
+        else _log('SELFCHECK', '所有关键元素就绪');
+        _log('SELFCHECK', '_triggerCamera=' + typeof window._triggerCamera + ' handleImageSelect=' + typeof handleImageSelect);
+        var ci = document.getElementById('cameraInput');
+        if (ci) _log('SELFCHECK', 'cameraInput type=' + ci.type + ' accept=' + ci.accept + ' display=' + ci.style.display);
+        else _log('SELFCHECK', 'CRITICAL: cameraInput 为 null!');
+        // 额外检查：onclick 属性是否绑定
+        var btn = document.querySelector('button[onclick*="_triggerCamera"]');
+        _log('SELFCHECK', '拍照按钮存在=' + (!!btn));
+      }, 50);
+
+      function handleImageSelect(e) {
+        _log('FILE', 'onchange 触发, files=' + (e.target.files ? e.target.files.length : 0));
+        if (!e.target.files || !e.target.files.length) return;
+        var files = [].slice.call(e.target.files);
+        _log('FILE', '收到 ' + files.length + ' 个文件: ' + files.map(function(f){return f.name+'('+f.size+')'}).join(', '));
+        e.target.value = '';
+        if (window._processSelectedFiles) {
+          _log('FILE', '模块已就绪，直接处理');
+          window._processSelectedFiles(files);
+        } else {
+          _log('FILE', '模块未就绪，放入队列');
+          window._pendingFiles.push(files);
+        }
+      }
+
+      window.addEventListener('error', function(e) {
+        try { _log('ERROR', '全局异常: ' + (e.message||e) + ' @ ' + (e.filename||'') + ':' + (e.lineno||'')); } catch(ignore) {}
+      });
+
+      // 调试面板：三击顶部 → 弹出可复制的文本框
+      (function(){
+        var clicks=0, timer=null;
+        document.addEventListener('click', function(e){
+          if (e.clientY > 60) { clicks=0; return; }
+          clicks++; clearTimeout(timer);
+          timer=setTimeout(function(){ clicks=0; }, 800);
+          if (clicks>=3) {
+            clicks=0;
+            var logs = window._dbg.slice(-100).join('\n');
+            var saved = '';
+            try { saved = JSON.parse(localStorage.getItem('_meter_debug')||'[]').slice(-100).join('\n'); } catch(e){}
+            var text = '=== 内存日志 ===\n' + logs + '\n\n=== 持久化日志 ===\n' + saved;
+
+            var overlay = document.createElement('div');
+            overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:99999;display:flex;flex-direction:column;padding:12px';
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.readOnly = true;
+            ta.style.cssText = 'flex:1;width:100%;font-size:11px;font-family:monospace;background:#1e1e1e;color:#e0e0e0;border:1px solid #444;border-radius:6px;padding:8px;resize:none';
+            var row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:8px;margin-top:8px';
+            var copyBtn = document.createElement('button');
+            copyBtn.textContent = '📋 复制';
+            copyBtn.style.cssText = 'flex:1;padding:10px;background:#1a73e8;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer';
+            copyBtn.onclick = function() {
+              ta.select();
+              try { navigator.clipboard.writeText(text); } catch(e) { document.execCommand('copy'); }
+              copyBtn.textContent = '✅ 已复制';
+            };
+            var closeBtn = document.createElement('button');
+            closeBtn.textContent = '✕ 关闭';
+            closeBtn.style.cssText = 'padding:10px 16px;background:#444;color:#fff;border:none;border-radius:8px;font-size:14px;cursor:pointer';
+            closeBtn.onclick = function() { document.body.removeChild(overlay); };
+            row.appendChild(copyBtn);
+            row.appendChild(closeBtn);
+            overlay.appendChild(ta);
+            overlay.appendChild(row);
+            document.body.appendChild(overlay);
+          }
+        });
+      })();
+    </script>
+
+    <!-- 拍照 / 相册：v1.0 兼容模式 — 隐藏 input + .click() 触发 -->
+    <div class="btn-group" style="margin-top:8px">
+      <button class="btn btn-primary" onclick="window._triggerCamera()">📸 拍照</button>
+      <button class="btn btn-outline" onclick="window._triggerGallery()">🖼 相册</button>
+    </div>
+    <input type="file" id="cameraInput" accept="image/*" capture="environment" style="display:none" onchange="handleImageSelect(event)">
+    <input type="file" id="galleryInput" accept="image/*" multiple style="display:none" onchange="handleImageSelect(event)">
+
+    <!-- 模型选择 -->
+    <div class="card" style="margin-top:12px">
+      <div class="model-bar">
+        <label>提供商</label>
+        <select id="recogProviderSelect"></select>
+        <label>模型</label>
+        <select id="recogModelSelect"></select>
+      </div>
+    </div>
+
+    <!-- 识别按钮 -->
+    <button class="btn btn-success btn-block" id="startRecogBtn">▶ 批量识别</button>
+
+    <!-- 进度条 -->
+    <div class="progress-wrap" id="progressWrap" style="display:none">
+      <div class="progress-info" id="progressInfo">0 / 0</div>
+      <div class="progress-bar">
+        <div class="progress-fill" id="progressBar" style="width:0%"></div>
+      </div>
+    </div>
+
+    <!-- 当前选中图片的识别结果 -->
+    <div class="card" id="recogCurrentResult" style="display:none;margin-top:12px">
+      <div class="card-title">📋 当前识别结果</div>
+      <div class="detail-grid" id="currentResultGrid"></div>
+      <div id="currentResultObs" style="margin-top:8px;padding:8px;background:var(--bg);border-radius:6px;font-size:12px;color:var(--text2);display:none"></div>
+    </div>
+  </div>
+
+  <!-- ===== Page: 结果 ===== -->
+  <div class="page" id="pageResults">
+    <!-- 工具栏 -->
+    <div class="card" style="padding:12px 16px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <span style="font-weight:600;flex-shrink:0">记录 (<span id="resultCount">0</span>)</span>
+        <select class="inline-select" id="resultsSort" style="flex:1;min-width:80px"></select>
+        <button class="btn btn-outline btn-sm" id="resultsExport">📤 导出</button>
+        <button class="btn btn-danger btn-sm" id="resultsClear">清空</button>
+      </div>
+    </div>
+
+    <!-- 搜索 -->
+    <div class="search-wrap">
+      <input type="text" class="search-input" id="resultsSearch" placeholder="🔍 搜索文件名、编号、厂家...">
+    </div>
+
+    <!-- 结果列表 -->
+    <div id="resultsList"></div>
+    <div class="empty-state" id="resultsEmpty">
+      <div class="icon">📭</div>
+      <strong>暂无记录</strong>
+      <p style="font-size:13px;margin-top:4px">识别电表后结果将显示在这里</p>
+    </div>
+  </div>
+
+  <!-- ===== Page: 设置 ===== -->
+  <div class="page" id="pageSettings">
+    <div class="card">
+      <div class="card-title">⚙ 模型提供商</div>
+      <div class="form-group">
+        <label>选择提供商</label>
+        <select id="settingsProviderSelect"></select>
+      </div>
+      <div id="providerSettingsFields"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">📝 识别提示词</div>
+      <textarea id="settingsPromptEditor">请仔细分析这张电表图片...</textarea>
+      <div style="display:flex;gap:8px;margin-top:8px">
+        <button class="btn btn-outline btn-sm" onclick="window._resetPrompt()">↺ 恢复默认</button>
+        <button class="btn btn-primary btn-sm" onclick="window._savePrompt()">保存提示词</button>
+      </div>
+    </div>
+
+    <!-- 报告预览 -->
+    <div class="card">
+      <div class="card-title">📄 报告预览</div>
+      <div class="report-text" id="reportText"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">ℹ 关于</div>
+      <div style="font-size:13px;color:var(--text2);line-height:1.6">
+        电表智能识别 v3.0<br>
+        支持 DeepSeek / 智谱AI / 阿里云通义千问 / 百度文心 / OpenAI兼容<br>
+        数据仅存储在本地设备
+      </div>
+    </div>
+  </div>
+</main>
+
+<!-- ===== Bottom Navigation ===== -->
+<nav class="nav">
+  <button class="active" data-tab="images">
+    <span class="nav-icon">📷</span> 图片
+  </button>
+  <button data-tab="results">
+    <span class="nav-icon">📋</span> 结果
+    <span class="badge" id="resultBadge" style="display:none">0</span>
+  </button>
+  <button data-tab="settings">
+    <span class="nav-icon">⚙</span> 设置
+  </button>
+</nav>
+
+<!-- ===== Modal ===== -->
+<div class="modal-overlay" id="modalOverlay">
+  <div class="modal-content" id="modalContent">
+    <button class="modal-close" onclick="window.closeModal()">✕</button>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<!-- ===== Toast ===== -->
+<div class="toast" id="toast"></div>
+
+
+<!-- ===== Scripts ===== -->
+<script src="js/bundle.js"></script>
+</body>
+</html>
