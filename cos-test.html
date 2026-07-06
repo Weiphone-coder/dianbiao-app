@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>COS 上传诊断</title>
+<style>
+  body { font-family: monospace; max-width: 600px; margin: 20px auto; padding: 0 16px; background: #1e1e1e; color: #e0e0e0; }
+  h2 { color: #1a73e8; }
+  .log { background: #111; padding: 12px; border-radius: 6px; max-height: 400px; overflow-y: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
+  .log .ok { color: #4caf50; }
+  .log .err { color: #f44336; }
+  .log .info { color: #2196f3; }
+  button { padding: 12px 20px; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; margin: 4px; }
+  .btn-test { background: #1a73e8; color: #fff; }
+  .btn-clear { background: #444; color: #fff; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+</style>
+</head>
+<body>
+<h2>🔧 COS 上传诊断</h2>
+
+<button class="btn-test" onclick="runDiagnostic()">▶ 开始诊断</button>
+<button class="btn-clear" onclick="clearLog()">清空日志</button>
+<div class="log" id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/cos-js-sdk-v5@1.8.0/dist/cos-js-sdk-v5.min.js"></script>
+<script>
+const logEl = document.getElementById('log');
+
+function log(msg, cls) {
+  const line = `[${new Date().toISOString().slice(11,23)}] [${cls||'info'}] ${msg}`;
+  logEl.innerHTML += `<span class="${cls||'info'}">${line}</span>\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+  console.log(msg);
+}
+
+async function runDiagnostic() {
+  clearLog();
+
+  const bucket = 'lhh-13983780145-1317291028';
+  const region = 'ap-chongqing';
+  const secretId = 'YOUR_SECRET_ID';
+  const secretKey = 'YOUR_SECRET_KEY';
+
+  // Step 1: SDK 加载检查
+  log('Step 1: 检查 COS SDK...', 'info');
+  if (typeof COS === 'undefined') {
+    log('❌ window.COS 未定义 — SDK CDN 加载失败!', 'err');
+    return;
+  }
+  log('✓ COS SDK 已加载, version=' + (COS.version || 'unknown'), 'ok');
+
+  // Step 2: 初始化
+  log('Step 2: 初始化 COS (SecretId/SecretKey 直接认证)...', 'info');
+  let cos;
+  try {
+    cos = new COS({ SecretId: secretId, SecretKey: secretKey });
+    log('✓ COS 实例创建成功', 'ok');
+  } catch (e) {
+    log('❌ COS 初始化失败: ' + (e.message || String(e)), 'err');
+    return;
+  }
+
+  // Step 3: 测试上传 TXT
+  log('Step 3: 上传测试 TXT...', 'info');
+  const testKey = 'hewei/pending/_diagnostic_/2024-06-17_test.txt';
+  const testContent = '[RECORD]\nmeter_number=DIAG001\ncurrent_kwh=888.8\nphone=13800138000\n[/RECORD]\n';
+
+  await new Promise((resolve) => {
+    cos.putObject({
+      Bucket: bucket,
+      Region: region,
+      Key: testKey,
+      Body: testContent,
+      ContentType: 'text/plain; charset=utf-8',
+      onProgress: function(progress) {
+        log('  进度: ' + (progress.percent*100).toFixed(1) + '%', 'info');
+      }
+    }, (err, data) => {
+      if (err) {
+        log('❌ 上传失败!', 'err');
+        log('  error: ' + (err.error || ''), 'err');
+        log('  code: ' + (err.code || ''), 'err');
+        log('  statusCode: ' + (err.statusCode || ''), 'err');
+        log('  message: ' + (err.message || ''), 'err');
+        log('  url: ' + (err.url || ''), 'err');
+        if (err.headers) {
+          log('  response headers: ' + JSON.stringify(err.headers), 'err');
+        }
+        log('', 'info');
+        log('完整错误对象: ' + JSON.stringify(err, Object.keys(err), 2), 'err');
+      } else {
+        log('✓ 上传成功! ETag=' + (data.ETag || '?'), 'ok');
+        log('  状态码: ' + data.statusCode, 'ok');
+        log('  Location: ' + (data.Location || ''), 'ok');
+
+        // Step 4: 清理测试文件
+        log('Step 4: 清理测试文件...', 'info');
+        cos.deleteObject({
+          Bucket: bucket,
+          Region: region,
+          Key: testKey,
+        }, (err2, data2) => {
+          if (err2) {
+            log('  清理失败: ' + err2.message, 'err');
+          } else {
+            log('✓ 测试文件已清理', 'ok');
+          }
+        });
+      }
+      resolve();
+    });
+  });
+
+  // Step 5: 检查上次错误
+  log('Step 5: 检查应用上次错误日志...', 'info');
+  try {
+    const lastErr = JSON.parse(localStorage.getItem('_meter_cos_last_error') || 'null');
+    if (lastErr) {
+      log('找到上次错误: ' + JSON.stringify(lastErr, null, 2), 'err');
+    } else {
+      log('没有历史错误记录', 'info');
+    }
+  } catch (e) {
+    log('读取错误日志失败', 'err');
+  }
+
+  log('\n诊断完成。', 'info');
+}
+
+function clearLog() {
+  logEl.innerHTML = '';
+}
+</script>
+</body>
+</html>

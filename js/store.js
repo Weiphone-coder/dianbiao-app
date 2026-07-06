@@ -135,3 +135,38 @@ export function getStorageUsage() {
   }
   return total;
 }
+
+// ── COS 同步状态 ──
+
+const COS_SYNC_KEY = '_meter_cos_sync';
+
+export function loadCosSyncState() {
+  try {
+    const raw = localStorage.getItem(COS_SYNC_KEY);
+    if (!raw) return { lastUploadTs: null, uploadedIds: [] };
+    const state = JSON.parse(raw);
+    store.set('cosSyncState', state);
+    return state;
+  } catch (e) {
+    return { lastUploadTs: null, uploadedIds: [] };
+  }
+}
+
+export function saveCosSyncState(state) {
+  try {
+    localStorage.setItem(COS_SYNC_KEY, JSON.stringify(state));
+    store.set('cosSyncState', state);
+  } catch (e) {
+    console.error('saveCosSyncState error:', e);
+  }
+}
+
+/**
+ * 获取尚未上传到 COS 的记录
+ */
+export function getUnsyncedRecords() {
+  const results = store.get('results') || [];
+  const syncState = store.get('cosSyncState') || loadCosSyncState();
+  const uploadedIds = new Set(syncState.uploadedIds || []);
+  return results.filter(r => !uploadedIds.has(r.id));
+}

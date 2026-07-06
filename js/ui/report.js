@@ -5,6 +5,7 @@
 import { generateReport } from '../export.js';
 import store from '../state.js';
 
+
 export function initReport() {
   store.subscribe('results', () => renderReport());
 }

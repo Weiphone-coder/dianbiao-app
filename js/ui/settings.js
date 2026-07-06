@@ -3,7 +3,7 @@
 // ============================================================
 
 import store from '../state.js';
-import { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS } from '../config.js';
+import { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS, COS_DEFAULTS } from '../config.js';
 import { saveSettings as persistSettings, loadSettings } from '../store.js';
 import { showToast } from './toast.js';
 
@@ -11,6 +11,7 @@ export function initSettings() {
   populateProviderSelect();
   renderProviderFields();
   renderVerifierFields();
+  renderCOSFields();
   loadPrompt();
 }
 
@@ -158,6 +159,66 @@ window._onVerifierChange = function () {
   }
 };
 
+// ── COS 配置回调 ──
+
+function renderCOSFields() {
+  const container = document.getElementById('cosSettingsFields');
+  if (!container) return;
+
+  const saved = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+  const bucket = saved.cosBucket || COS_DEFAULTS.bucket;
+  const region = saved.cosRegion || COS_DEFAULTS.region;
+  const secretId = saved.cosSecretId || COS_DEFAULTS.secretId;
+  const secretKey = saved.cosSecretKey || COS_DEFAULTS.secretKey;
+  const phoneNumber = saved.phoneNumber || COS_DEFAULTS.phoneNumber || '';
+
+  // 同步到 store
+  store.set('cosConfig', { bucket, region, secretId, secretKey, phoneNumber });
+
+  let html = `<div class="form-group">
+    <label>COS Bucket</label>
+    <input type="text" id="settingsCosBucket" value="${escapeHtml(bucket)}"
+           placeholder="mybucket-1250000000" onchange="window._onCosSettingsChange()">
+  </div>
+  <div class="form-group">
+    <label>Region（区域）</label>
+    <input type="text" id="settingsCosRegion" value="${escapeHtml(region)}"
+           placeholder="ap-guangzhou" onchange="window._onCosSettingsChange()">
+  </div>
+  <div class="form-group">
+    <label>SecretId</label>
+    <input type="password" id="settingsCosSecretId" value="${escapeHtml(secretId)}"
+           placeholder="COS SecretId" onchange="window._onCosSettingsChange()">
+  </div>
+  <div class="form-group">
+    <label>SecretKey</label>
+    <input type="password" id="settingsCosSecretKey" value="${escapeHtml(secretKey)}"
+           placeholder="COS SecretKey" onchange="window._onCosSettingsChange()">
+  </div>
+  <div class="form-group">
+    <label>手机号码（用于文件区分）</label>
+    <input type="tel" id="settingsPhoneNumber" value="${escapeHtml(phoneNumber)}"
+           placeholder="如: 13800138000" onchange="window._onCosSettingsChange()">
+  </div>
+  <p style="font-size:11px;color:var(--text2);margin-top:4px">
+    ☁ 配置 COS 后可批量上传识别结果至云端，并离线查询数据库<br>
+    ⚠ 密钥已内置默认值，无需额外配置即可使用
+  </p>`;
+
+  container.innerHTML = html;
+}
+
+window._onCosSettingsChange = function () {
+  const bucket = document.getElementById('settingsCosBucket')?.value || '';
+  const region = document.getElementById('settingsCosRegion')?.value || 'ap-guangzhou';
+  const secretId = document.getElementById('settingsCosSecretId')?.value || '';
+  const secretKey = document.getElementById('settingsCosSecretKey')?.value || '';
+  const phoneNumber = document.getElementById('settingsPhoneNumber')?.value || '';
+
+  store.set('cosConfig', { bucket, region, secretId, secretKey, phoneNumber });
+  persistAll();
+};
+
 // ── 窗口回调 ──
 
 window._onSettingsChange = function () {
@@ -216,6 +277,7 @@ function persistAll() {
 const _origPersistAll = persistAll;
 persistAll = function () {
   const promptEl = document.getElementById('settingsPromptEditor');
+  const cosConfig = store.get('cosConfig') || {};
   const data = {
     apiKeys: store.get('apiKeys'),
     secretKeys: store.get('secretKeys'),
@@ -224,6 +286,11 @@ persistAll = function () {
     model: store.get('model'),
     verifierProvider: store.get('verifierProvider'),
     verifierModel: store.get('verifierModel'),
+    cosBucket: cosConfig.bucket || '',
+    cosRegion: cosConfig.region || 'ap-guangzhou',
+    cosSecretId: cosConfig.secretId || '',
+    cosSecretKey: cosConfig.secretKey || '',
+    phoneNumber: cosConfig.phoneNumber || '',
     prompt: promptEl ? promptEl.value : DEFAULT_PROMPT,
   };
   try {

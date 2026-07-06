@@ -12,7 +12,7 @@ export function initNav() {
 export function switchPage(name) {
   // 页面切换
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-  const pageMap = { recog: 'pageImages', images: 'pageImages', results: 'pageResults', settings: 'pageSettings' };
+  const pageMap = { recog: 'pageImages', images: 'pageImages', results: 'pageResults', query: 'pageQuery', settings: 'pageSettings' };
   const pageId = pageMap[name] || `page${name.charAt(0).toUpperCase() + name.slice(1)}`;
   const page = document.getElementById(pageId);
   if (page) page.classList.add('active');

@@ -1,6 +1,6 @@
 // ============================================================
 //  bundle.js — 自动生成，请勿手动编辑
-//  生成时间: 2026-06-10T08:26:33.506Z
+//  生成时间: 2026-06-17T08:37:16.648Z
 // ============================================================
 
 (function() {
@@ -91,6 +91,17 @@ __mod['state.js'] = {};
     sortDirection: 'asc',
     theme: 'light',
     serverUrl: 'http://10.0.2.2:8000', // 默认后端地址（Android 模拟器中 10.0.2.2 = 宿主机 localhost）
+    cosConfig: {
+      bucket: '',
+      region: 'ap-guangzhou',
+      secretId: '',
+      secretKey: '',
+      phoneNumber: '',
+    },
+    cosSyncState: {
+      lastUploadTs: null,
+      uploadedIds: [],
+    },
   };
 
   const store = createStore(initialState);
@@ -184,6 +195,24 @@ __mod['config.js'] = {};
     },
   };
 
+  // COS 相关常量
+  const COS_UPLOAD_CONCURRENCY = 3;
+
+  const COS_PREFIX = {
+    DB: 'hewei/db/meter_data.db',
+    PENDING: 'hewei/pending',
+    PHOTOS: 'hewei/photos',
+    META: 'hewei/meta/sync_state.json',
+  };
+
+  const COS_DEFAULTS = {
+    bucket: 'lhh-13983780145-1317291028',
+    region: 'ap-chongqing',
+    secretId: '',
+    secretKey: '',
+    phoneNumber: '',
+  };
+
   const DEFAULT_PROMPT = `请仔细分析这张电表图片，特别注意的是数字中小数点的位置；只提取能明确看到的信息。
 
   提取字段：
@@ -255,6 +284,9 @@ __mod['config.js'] = {};
   __mod['config.js'].FIELDS = FIELDS;
   __mod['config.js'].SORT_OPTIONS = SORT_OPTIONS;
   __mod['config.js'].PROVIDERS = PROVIDERS;
+  __mod['config.js'].COS_UPLOAD_CONCURRENCY = COS_UPLOAD_CONCURRENCY;
+  __mod['config.js'].COS_PREFIX = COS_PREFIX;
+  __mod['config.js'].COS_DEFAULTS = COS_DEFAULTS;
   __mod['config.js'].DEFAULT_PROMPT = DEFAULT_PROMPT;
 })();
 
@@ -400,12 +432,50 @@ __mod['store.js'] = {};
     }
     return total;
   }
+
+  // ── COS 同步状态 ──
+
+  const COS_SYNC_KEY = '_meter_cos_sync';
+
+  function loadCosSyncState() {
+    try {
+      const raw = localStorage.getItem(COS_SYNC_KEY);
+      if (!raw) return { lastUploadTs: null, uploadedIds: [] };
+      const state = JSON.parse(raw);
+      store.set('cosSyncState', state);
+      return state;
+    } catch (e) {
+      return { lastUploadTs: null, uploadedIds: [] };
+    }
+  }
+
+  function saveCosSyncState(state) {
+    try {
+      localStorage.setItem(COS_SYNC_KEY, JSON.stringify(state));
+      store.set('cosSyncState', state);
+    } catch (e) {
+      console.error('saveCosSyncState error:', e);
+    }
+  }
+
+  /**
+   * 获取尚未上传到 COS 的记录
+   */
+  function getUnsyncedRecords() {
+    const results = store.get('results') || [];
+    const syncState = store.get('cosSyncState') || loadCosSyncState();
+    const uploadedIds = new Set(syncState.uploadedIds || []);
+    return results.filter(r => !uploadedIds.has(r.id));
+  }
   // exports
   __mod['store.js'].loadSettings = loadSettings;
   __mod['store.js'].saveSettings = saveSettings;
   __mod['store.js'].loadResults = loadResults;
   __mod['store.js'].saveResults = saveResults;
   __mod['store.js'].getStorageUsage = getStorageUsage;
+  __mod['store.js'].loadCosSyncState = loadCosSyncState;
+  __mod['store.js'].saveCosSyncState = saveCosSyncState;
+  __mod['store.js'].getUnsyncedRecords = getUnsyncedRecords;
 })();
 
 // ── ui/theme.js ──
@@ -501,7 +571,7 @@ __mod['ui/nav.js'] = {};
   function switchPage(name) {
     // 页面切换
     document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-    const pageMap = { recog: 'pageImages', images: 'pageImages', results: 'pageResults', settings: 'pageSettings' };
+    const pageMap = { recog: 'pageImages', images: 'pageImages', results: 'pageResults', query: 'pageQuery', settings: 'pageSettings' };
     const pageId = pageMap[name] || `page${name.charAt(0).toUpperCase() + name.slice(1)}`;
     const page = document.getElementById(pageId);
     if (page) page.classList.add('active');
@@ -2112,6 +2182,1304 @@ __mod['ui/recognize.js'] = {};
   __mod['ui/recognize.js'].initRecognize = initRecognize;
 })();
 
+// ── cos.js ──
+__mod['cos.js'] = {};
+(function() {
+  // imports
+  const { COS_DEFAULTS, COS_UPLOAD_CONCURRENCY, COS_PREFIX } = __mod['config.js'];
+  // ============================================================
+  //  cos.js — 腾讯云 COS 操作 + sql.js 离线查询封装
+  //  依赖: cos-js-sdk-v5 (CDN), sql.js (CDN)
+  // ============================================================
+
+
+  // ── 模块状态 ──
+
+  let cosClient = null;
+  let cosBucket = null;       // 当前 bucket
+  let cosRegion = null;       // 当前 region
+  let sqlModule = null;       // sql.js WASM 模块实例
+  let dbHandle = null;        // 当前加载的 sql.js Database
+  let dbEtagCache = null;     // { etag, timestamp }
+  let _useNative = false;
+
+  const ETAG_CACHE_KEY = '_meter_cos_db_etag';
+
+  function _checkNative() {
+    if (_useNative) return true;
+    try { _useNative = typeof AndroidDb !== 'undefined' && AndroidDb !== null; return _useNative; }
+    catch (e) { return false; }
+  }
+
+  // ── 初始化 ──
+
+  /**
+   * 初始化 COS SDK 实例
+   * @param {object} config - { bucket, region, secretId, secretKey }
+   */
+  function initCOS(config) {
+    if (!window.COS) {
+      throw new Error('COS SDK 未加载，请检查 CDN 引入');
+    }
+
+    const bucket = config.bucket || COS_DEFAULTS.bucket;
+    const region = config.region || COS_DEFAULTS.region;
+    const secretId = config.secretId || COS_DEFAULTS.secretId;
+    const secretKey = config.secretKey || COS_DEFAULTS.secretKey;
+
+    if (!bucket || !secretId || !secretKey) {
+      throw new Error('COS 未配置: 请在设置中填写 Bucket、SecretId 和 SecretKey');
+    }
+
+    cosBucket = bucket;
+    cosRegion = region;
+
+    // 直接传永久密钥（v1.8.0 原生支持，兼容性最好）
+    cosClient = new window.COS({
+      SecretId: secretId,
+      SecretKey: secretKey,
+    });
+
+    return cosClient;
+  }
+
+  // ── 上传操作 ──
+
+  /**
+   * 批量上传识别结果到 COS（TXT 格式）
+   * @param {Array} records - 待上传记录
+   * @param {string} phoneNumber - 用户手机号
+   * @param {Function} onProgress - (completed, total)
+   * @returns {Promise<{success: number, failed: number, errors: Array}>}
+   */
+  async function batchUploadToCOS(records, phoneNumber, onProgress) {
+    if (!cosClient) throw new Error('COS 未初始化');
+    if (!records.length) return { success: 0, failed: 0, errors: [] };
+
+    const bucket = cosBucket;
+    const region = cosRegion;
+    const prefix = COS_PREFIX;
+
+    let completed = 0;
+    const total = records.length;
+    const results = { success: 0, failed: 0, errors: [] };
+
+    // 并发控制（最多 COS_UPLOAD_CONCURRENCY 个同时上传）
+    const queue = [...records];
+
+    async function worker() {
+      while (queue.length) {
+        const record = queue.shift();
+        if (!record) break;
+
+        const ts = record.timestamp || Date.now();
+        const date = new Date(ts).toISOString().slice(0, 10); // YYYY-MM-DD
+        const keyBase = `${prefix.PENDING}/${phoneNumber}/${date}_${record.id}`;
+
+        try {
+          // 上传照片（如果有）
+          let photoKey = '';
+          if (record.imageData && record.imageData.startsWith('data:image')) {
+            photoKey = `${prefix.PHOTOS}/${phoneNumber}/${date}_${record.meter_number || 'unknown'}.jpg`;
+            await _uploadPhoto(bucket, region, photoKey, record.imageData);
+          }
+
+          // 上传 TXT 记录（结构化 key=value 文本，不含 base64 图片数据）
+          const txtContent = _toTxtRecord(record, phoneNumber, photoKey);
+          await _uploadTxt(bucket, region, `${keyBase}.txt`, txtContent);
+
+          results.success++;
+        } catch (err) {
+          results.failed++;
+          results.errors.push(`${record.fileName || '未知'}: ${err.message}`);
+        }
+
+        completed++;
+        if (onProgress) onProgress(completed, total);
+      }
+    }
+
+    // 启动并发 worker
+    const workers = [];
+    const concurrency = Math.min(COS_UPLOAD_CONCURRENCY, records.length);
+    for (let i = 0; i < concurrency; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+
+    return results;
+  }
+
+  function _uploadPhoto(bucket, region, key, imageDataUrl) {
+    return new Promise((resolve, reject) => {
+      // 提取 base64 数据
+      const base64 = imageDataUrl.includes('base64,')
+        ? imageDataUrl.split('base64,')[1]
+        : imageDataUrl;
+
+      // 将 base64 转为 Blob
+      const byteChars = atob(base64);
+      const byteNums = new Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) {
+        byteNums[i] = byteChars.charCodeAt(i);
+      }
+      const blob = new Blob([new Uint8Array(byteNums)], { type: 'image/jpeg' });
+
+      cosClient.putObject({
+        Bucket: bucket,
+        Region: region,
+        Key: key,
+        Body: blob,
+        ContentType: 'image/jpeg',
+      }, (err, data) => {
+        if (err) {
+          // 构造更详细的错误信息
+          const detail = {
+            error: err.error || err.code || '',
+            statusCode: err.statusCode || '',
+            message: err.message || String(err),
+            key: key,
+          };
+          reject(new Error(JSON.stringify(detail)));
+        } else resolve(data);
+      });
+    });
+  }
+
+  function _uploadTxt(bucket, region, key, txtContent) {
+    return new Promise((resolve, reject) => {
+      cosClient.putObject({
+        Bucket: bucket,
+        Region: region,
+        Key: key,
+        Body: txtContent,
+        ContentType: 'text/plain; charset=utf-8',
+      }, (err, data) => {
+        if (err) {
+          const detail = {
+            error: err.error || err.code || '',
+            statusCode: err.statusCode || '',
+            message: err.message || String(err),
+            key: key,
+          };
+          reject(new Error(JSON.stringify(detail)));
+        } else resolve(data);
+      });
+    });
+  }
+
+  /**
+   * 将前端 record 转为结构化 TXT 文本（key=value，[RECORD]...[\\RECORD] 分隔）
+   * 去除 imageData base64，改为 photo_path 引用
+   */
+  function _toTxtRecord(record, phoneNumber, photoKey) {
+    const lines = [
+      '[RECORD]',
+      `meter_number=${record.meter_number || ''}`,
+      `current_ampere=${record.current_ampere || ''}`,
+      `current_voltage=${record.current_voltage || ''}`,
+      `current_kwh=${record.current_kwh || ''}`,
+      `manufacture_date=${record.manufacture_date || ''}`,
+      `manufacturer=${record.manufacturer || ''}`,
+      `confidence=${record.confidence || ''}`,
+      `phone=${phoneNumber}`,
+      `timestamp=${record.timestamp || Date.now()}`,
+      `file_name=${record.fileName || ''}`,
+      `raw_observations=${(record.raw_observations || '').replace(/\n/g, ' ')}`,
+      `photo_path=${photoKey || ''}`,
+      // 双模型投票信息
+      `vote_consistent=${record.voteConsistent ? '1' : '0'}`,
+      `vote_summary=${record.voteSummary || ''}`,
+      `verifier_provider=${record.verifierProvider || ''}`,
+      `verifier_model=${record.verifierModel || ''}`,
+      '[/RECORD]',
+    ];
+    return lines.join('\n') + '\n';
+  }
+
+  // ── 下载操作 ──
+
+  /**
+   * 下载 meter.db 并加载到 sql.js（使用 ETag 缓存）
+   * @returns {Promise<{stats: object, updated: boolean}>}
+   */
+  async function downloadDatabase(onProgress) {
+    if (!cosClient) throw new Error('COS 未初始化');
+
+    const bucket = cosBucket;
+    const region = cosRegion;
+    const key = `${COS_PREFIX.DB}`;
+
+    // 检查 ETag 缓存
+    const useNative = _checkNative();
+    let cachedEtag = null;
+    let dbIsLoaded = false;
+    if (useNative) {
+      cachedEtag = AndroidDb.dbGetEtag();
+      dbIsLoaded = AndroidDb.dbIsOpen();
+    } else {
+      const cached = _loadEtagCache();
+      if (cached) cachedEtag = cached.etag;
+      dbIsLoaded = !!dbHandle;
+    }
+    let remoteEtag = null;
+    if (cachedEtag) {
+      try {
+        const headResult = await _headObject(bucket, region, key);
+        remoteEtag = headResult.ETag;
+        if (remoteEtag && remoteEtag === cachedEtag && dbIsLoaded) {
+          if (onProgress) onProgress(100);
+          const stats = useNative ? JSON.parse(AndroidDb.dbGetStats()) : getDbStats();
+          return { stats, updated: false };
+        }
+      } catch (e) {}
+    }
+
+    if (useNative) {
+      if (onProgress) onProgress(-1);
+      const signedUrl = await _getSignedUrl(bucket, region, key);
+      const ok = AndroidDb.dbDownload(signedUrl);
+      if (!ok) throw new Error('数据库保存失败，请重试');
+      const stats = JSON.parse(AndroidDb.dbGetStats());
+      if (stats.recordCount === 0 && stats.meterCount === 0) {
+        AndroidDb.dbClear();
+        throw new Error('数据库表结构不完整（缺少必要表），请在 PC 端运行 python cli.py sync 重新生成数据库');
+      }
+      AndroidDb.dbSetEtag(remoteEtag || '');
+      AndroidDb.dbSetEtagTs(Date.now());
+      if (onProgress) onProgress(100);
+      return { stats, updated: true };
+    } else {
+      const data = await _getObject(bucket, region, key, onProgress);
+      if (!data) throw new Error('数据库不存在，请先在 PC 端执行 sync');
+      if (onProgress) onProgress(-1);
+      await _loadSqlDatabase(data);
+      if (onProgress) onProgress(100);
+      const valid = _verifyDatabase();
+      if (!valid) {
+        dbHandle = null;
+        _saveEtagCache('');
+        throw new Error('数据库表结构不完整（缺少必要表），请在 PC 端运行 python cli.py sync 重新生成数据库');
+      }
+      const etag = data.ETag || '';
+      _saveEtagCache(etag);
+      const stats = getDbStats();
+      return { stats, updated: true };
+    }
+  }
+
+  function _getSignedUrl(bucket, region, key) {
+    return new Promise((resolve, reject) => {
+      var t = setTimeout(function() { reject(new Error('COS 签名URL 请求超时(15s)')); }, 15000);
+      cosClient.getObjectUrl({
+        Bucket: bucket, Region: region, Key: key, Sign: true,
+      }, function(err, data) {
+        clearTimeout(t);
+        if (err) reject(err);
+        else resolve(data.Url);
+      });
+    });
+  }
+
+  function _headObject(bucket, region, key) {
+    return new Promise((resolve, reject) => {
+      var t = setTimeout(function() { reject(new Error('COS 请求超时(15s)，请检查网络连接')); }, 15000);
+      cosClient.headObject({ Bucket: bucket, Region: region, Key: key },
+        (err, data) => {
+          clearTimeout(t);
+          if (err) reject(err);
+          else resolve(data);
+        });
+    });
+  }
+
+  function _getObject(bucket, region, key, onProgress) {
+    return new Promise((resolve, reject) => {
+      var t = setTimeout(function() { reject(new Error('COS 下载超时(120s)，文件过大或网络不稳定')); }, 120000);
+      cosClient.getObject({
+        Bucket: bucket, Region: region, Key: key, DataType: 'arraybuffer',
+        onProgress: function(info) {
+          if (onProgress && info.percent != null) onProgress(info.percent * 100);
+        },
+      }, (err, data) => {
+        clearTimeout(t);
+        if (err) reject(err);
+        else resolve(data);
+      });
+    });
+  }
+
+  /**
+   * 检查数据库是否有更新
+   * @returns {Promise<boolean>}
+   */
+  async function checkDatabaseUpdate() {
+    if (!cosClient) return false;
+
+    const bucket = cosBucket;
+    const region = cosRegion;
+    const key = `${COS_PREFIX.DB}`;
+    const useNative = _checkNative();
+
+    try {
+      const headResult = await _headObject(bucket, region, key);
+      const remoteEtag = headResult.ETag;
+      if (useNative) {
+        const cached = AndroidDb.dbGetEtag();
+        return !cached || remoteEtag !== cached;
+      } else {
+        const cached = _loadEtagCache();
+        return !cached || remoteEtag !== cached.etag;
+      }
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ── sql.js 封装 ──
+
+  /**
+   * 初始化 sql.js WASM 模块
+   */
+  async function initSqlJS() {
+    if (sqlModule) return sqlModule;
+
+    if (!window.initSqlJs) {
+      throw new Error('sql.js 未加载，请检查 CDN 引入');
+    }
+
+    sqlModule = await window.initSqlJs({
+      locateFile: file => `vendor/${file}`,
+    });
+    return sqlModule;
+  }
+
+  async function _loadSqlDatabase(data) {
+    await initSqlJS();
+
+    // 释放旧 DB
+    if (dbHandle) {
+      try { dbHandle.close(); } catch (e) { /* ignore */ }
+    }
+
+    const uint8 = new Uint8Array(data.Body || data);
+    dbHandle = new sqlModule.Database(uint8);
+  }
+
+  /**
+   * 查询电表历史读数
+   * @param {string} meterNumber - 电表编号
+   * @param {number} limit - 返回条数
+   * @returns {Array}
+   */
+  function queryMeterHistory(meterNumber, limit = 12) {
+    if (_checkNative()) {
+      const json = AndroidDb.dbQueryParams(
+        "SELECT reading_value AS reading_kwh, reading_date FROM meter_reading_record WHERE meter_no = ? ORDER BY reading_date DESC LIMIT ?",
+        JSON.stringify([meterNumber, String(limit)])
+      );
+      return JSON.parse(json).map(function(r) { return Object.assign(r, { consumption_kwh: null, bill_amount: null, source: 'ai_recognition', notes: null, created_at: null }); });
+    }
+    if (!dbHandle) throw new Error('数据库未加载，请先下载');
+
+    const stmt = dbHandle.prepare(`
+      SELECT reading_value AS reading_kwh, reading_date
+      FROM meter_reading_record
+      WHERE meter_no = ?
+      ORDER BY reading_date DESC
+      LIMIT ?
+    `);
+    stmt.bind([meterNumber, limit]);
+
+    const results = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject();
+      results.push(Object.assign(row, { consumption_kwh: null, bill_amount: null, source: 'ai_recognition', notes: null, created_at: null }));
+    }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * 查询电表档案
+   * @param {string} search - 搜索关键词（编号或厂家，可选）
+   * @param {number} limit
+   * @returns {Array}
+   */
+  function queryMeters(search, limit = 50) {
+    if (_checkNative()) {
+      let keyword = (search && search.trim()) ? '%' + search.trim() + '%' : null;
+      let sql, params;
+      if (keyword) {
+        sql = "SELECT id, meter_no AS meter_number FROM meter_daily_reading WHERE meter_no LIKE ? ORDER BY id DESC LIMIT ?";
+        params = JSON.stringify([keyword, String(limit)]);
+      } else {
+        sql = "SELECT id, meter_no AS meter_number FROM meter_daily_reading ORDER BY id DESC LIMIT ?";
+        params = JSON.stringify([String(limit)]);
+      }
+      return JSON.parse(AndroidDb.dbQueryParams(sql, params)).map(function(r) { return Object.assign(r, { manufacturer: null, install_date: null, address: null, notes: null, created_at: null }); });
+    }
+    if (!dbHandle) throw new Error('数据库未加载，请先下载');
+
+    try {
+      let sql = `SELECT id, meter_no AS meter_number FROM meter_daily_reading`;
+      const params = [];
+      if (search && search.trim()) {
+        sql += ` WHERE meter_no LIKE ?`;
+        params.push('%' + search.trim() + '%');
+      }
+      sql += ` ORDER BY id DESC LIMIT ?`;
+      params.push(limit);
+
+      const stmt = dbHandle.prepare(sql);
+      stmt.bind(params);
+      const results = [];
+      while (stmt.step()) {
+        results.push(Object.assign(stmt.getAsObject(), { manufacturer: null, install_date: null, address: null, notes: null, created_at: null }));
+      }
+      stmt.free();
+      return results;
+    } catch (e) {
+      console.warn('queryMeters: 表不存在或查询失败 —', e.message);
+      return [];
+    }
+  }
+
+  /**
+   * 查询电表最近一次读数
+   * @param {string} meterNumber
+   * @returns {object|null}
+   */
+  function queryLatestReading(meterNumber) {
+    const history = queryMeterHistory(meterNumber, 1);
+    return history.length ? history[0] : null;
+  }
+
+  /**
+   * 查询电表抄表记录（简化版，直接按 meter_no 查询 meter_reading_record）
+   * @param {string} meterNo - 电表编号
+   * @param {number} limit - 返回条数上限
+   * @returns {Array<{reading_date, reading_value}>}
+   */
+  function queryMeterRecords(meterNo, limit = 100) {
+    if (_checkNative()) {
+      return JSON.parse(AndroidDb.dbQueryParams(
+        "SELECT reading_date, reading_value FROM meter_reading_record WHERE meter_no = ? ORDER BY reading_date DESC LIMIT ?",
+        JSON.stringify([meterNo, String(limit)])
+      ));
+    }
+    if (!dbHandle) throw new Error('数据库未加载，请先下载');
+
+    const stmt = dbHandle.prepare(`
+      SELECT reading_date, reading_value
+      FROM meter_reading_record
+      WHERE meter_no = ?
+      ORDER BY reading_date DESC
+      LIMIT ?
+    `);
+    stmt.bind([meterNo, limit]);
+    const results = [];
+    while (stmt.step()) { results.push(stmt.getAsObject()); }
+    stmt.free();
+    return results;
+  }
+
+  /**
+   * 查询电表每日缴费度数（从 meter_daily_reading 宽表）
+   * @param {string} meterNo - 电表编号
+   * @param {string} startDate - 起始日期 YYYY-MM-DD
+   * @param {string} endDate - 结束日期 YYYY-MM-DD
+   * @returns {{meter_no: string, daily: Array<{date: string, value: number|null}>, total: number}}
+   */
+  function queryDailyReadings(meterNo, startDate, endDate) {
+    if (_checkNative()) {
+      let meterRows = JSON.parse(AndroidDb.dbQueryParams(
+        "SELECT meter_no FROM meter_daily_reading WHERE meter_no = ?", JSON.stringify([meterNo])
+      ));
+      if (!meterRows.length) return { meter_no: meterNo, daily: [], total: 0 };
+      let pragmaResult = JSON.parse(AndroidDb.dbExec("PRAGMA table_info('meter_daily_reading')", '[]'));
+      let colNames = pragmaResult[0].values.map(function(r) { return r[1]; });
+      let dateCols = colNames.filter(function(name) {
+        return /^\d{4}-\d{2}-\d{2}$/.test(name) && name >= startDate && name <= endDate;
+      }).sort();
+      if (!dateCols.length) return { meter_no: meterNo, daily: [], total: 0 };
+      let colsSql = dateCols.map(function(c) { return '"' + c + '"'; }).join(', ');
+      let result = JSON.parse(AndroidDb.dbExec(
+        "SELECT " + colsSql + " FROM meter_daily_reading WHERE meter_no = ?", JSON.stringify([meterNo])
+      ));
+      if (!result[0].values.length) return { meter_no: meterNo, daily: [], total: 0 };
+      let row = result[0].values[0];
+      let daily = dateCols.map(function(date, i) { return { date: date, value: row[i] }; }).filter(function(d) { return d.value != null; });
+      let total = daily.reduce(function(sum, d) { return sum + (d.value || 0); }, 0);
+      return { meter_no: meterNo, daily: daily, total: Math.round(total * 100) / 100 };
+    }
+    if (!dbHandle) throw new Error('数据库未加载，请先下载');
+
+    const meterRow = dbHandle.exec(
+      `SELECT meter_no FROM meter_daily_reading WHERE meter_no = ?`,
+      [meterNo]
+    );
+    if (!meterRow.length || !meterRow[0].values.length) {
+      return { meter_no: meterNo, daily: [], total: 0 };
+    }
+    const columns = dbHandle.exec("PRAGMA table_info('meter_daily_reading')")[0].values;
+    const colNames = columns.map(c => c[1]);
+    const dateCols = colNames.filter(name => {
+      return /^\d{4}-\d{2}-\d{2}$/.test(name) && name >= startDate && name <= endDate;
+    }).sort();
+    if (!dateCols.length) {
+      return { meter_no: meterNo, daily: [], total: 0 };
+    }
+    const colsSql = dateCols.map(c => '"' + c + '"').join(', ');
+    const result = dbHandle.exec(
+      `SELECT ${colsSql} FROM meter_daily_reading WHERE meter_no = ?`,
+      [meterNo]
+    );
+    if (!result.length || !result[0].values.length) {
+      return { meter_no: meterNo, daily: [], total: 0 };
+    }
+    const row = result[0].values[0];
+    const daily = dateCols.map((date, i) => ({
+      date,
+      value: row[i]
+    })).filter(d => d.value != null);
+    const total = daily.reduce((sum, d) => sum + (d.value || 0), 0);
+    return { meter_no: meterNo, daily, total: Math.round(total * 100) / 100 };
+  }
+
+  /**
+   * 获取数据库统计信息
+   * @returns {{meterCount, recordCount, latestSync}}
+   */
+  function getDbStats() {
+    if (_checkNative()) {
+      try { return JSON.parse(AndroidDb.dbGetStats()); }
+      catch (e) { return { meterCount: 0, recordCount: 0, latestSync: null }; }
+    }
+    if (!dbHandle) return { meterCount: 0, recordCount: 0, latestSync: null };
+
+    let meterCount = 0, recordCount = 0, latestSync = null;
+
+    try {
+      meterCount = dbHandle.exec('SELECT COUNT(*) as cnt FROM meter_daily_reading')[0]?.values[0]?.[0] || 0;
+    } catch (e) {
+      console.warn('getDbStats: meter_daily_reading 表不存在');
+    }
+
+    try {
+      recordCount = dbHandle.exec('SELECT COUNT(*) as cnt FROM meter_reading_record')[0]?.values[0]?.[0] || 0;
+    } catch (e) {
+      console.warn('getDbStats: meter_reading_record 表不存在');
+    }
+
+    try {
+      latestSync = dbHandle.exec('SELECT MAX(reading_date) FROM meter_reading_record')[0]?.values[0]?.[0] || null;
+    } catch (e) {
+      console.warn('getDbStats: 读取最后记录日期失败');
+    }
+
+    return { meterCount, recordCount, latestSync };
+  }
+
+  /**
+   * 验证已加载的数据库是否包含必要的表和至少一些数据
+   * @returns {boolean}
+   */
+  function _verifyDatabase() {
+    if (!dbHandle) return false;
+    try {
+      const tables = dbHandle.exec("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meter_daily_reading', 'meter_reading_record')");
+      if (!tables.length || !tables[0].values || tables[0].values.length < 2) {
+        console.warn('_verifyDatabase: 必要表缺失, 找到:', tables.length ? tables[0].values : 'none');
+        return false;
+      }
+      // 表结构完整即通过验证，允许空数据（首次使用场景）
+      return true;
+    } catch (e) {
+      console.warn('_verifyDatabase: 验证失败 —', e.message);
+      return false;
+    }
+  }
+
+  /**
+   * 清除数据库缓存（ETag + dbHandle），强制下次重新下载
+   */
+  function clearDatabaseCache() {
+    if (_checkNative()) {
+      AndroidDb.dbClear();
+      return;
+    }
+    if (dbHandle) {
+      try { dbHandle.close(); } catch (e) { /* ignore */ }
+      dbHandle = null;
+    }
+    dbEtagCache = null;
+    try { localStorage.removeItem(ETAG_CACHE_KEY); } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * 异常检测（离线 JS 版本，规则与后端 anomaly.py 等价）
+   * @param {string} meterNumber - 电表编号
+   * @param {number} currentKwh - 本次读数
+   * @returns {object} { status, reasons, lastReading, lastDate, suggestion }
+   */
+  function detectAnomalyLocal(meterNumber, currentKwh) {
+    const history = queryMeterHistory(meterNumber, 200);
+    history.reverse();
+
+    const result = {
+      status: 'normal',
+      reasons: [],
+      lastReading: null,
+      lastDate: null,
+      suggestion: '',
+    };
+
+    const TOLERANCE_RATIO = 0.02;
+    const SPIKE_RATIO = 2.0;
+    const DROP_RATIO = 0.5;
+    const MAX_MONTHLY = 10000;
+
+    if (!history.length) {
+      result.status = 'unknown';
+      result.reasons.push('无历史数据，无法比对');
+      result.suggestion = '首次录入，建议建立历史基准后再判断';
+      return result;
+    }
+
+    const latest = history[history.length - 1];
+    result.lastReading = latest.reading_kwh;
+    result.lastDate = latest.reading_date;
+
+    // 规则1: 读数倒转
+    const diff = currentKwh - result.lastReading;
+    if (diff < 0 && Math.abs(diff) > result.lastReading * TOLERANCE_RATIO) {
+      result.status = 'abnormal';
+      result.reasons.push(`读数倒转: 本次(${currentKwh}) < 上次(${result.lastReading}), 差值${diff.toFixed(1)}`);
+    }
+
+    // 规则2: 突增
+    if (result.lastReading > 0 && currentKwh > result.lastReading * SPIKE_RATIO) {
+      result.status = 'abnormal';
+      result.reasons.push(`读数突增: 本次(${currentKwh}) 远超上次(${result.lastReading}) ${SPIKE_RATIO}倍以上`);
+    }
+
+    // 规则3: 突降
+    if (result.lastReading > 0 && currentKwh < result.lastReading * DROP_RATIO && currentKwh > 0) {
+      result.status = 'abnormal';
+      result.reasons.push(`读数突降: 本次(${currentKwh}) 不足上次(${result.lastReading}) ${DROP_RATIO * 100}%`);
+    }
+
+    // 规则4: 连续不变
+    if (history.length >= 3) {
+      let sameCount = 0;
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (Math.abs((history[i].reading_kwh || 0) - currentKwh) < 0.01) {
+          sameCount++;
+        } else {
+          break;
+        }
+      }
+      if (sameCount >= 3) {
+        result.status = 'abnormal';
+        result.reasons.push(`连续${sameCount}次读数不变(${currentKwh})，可能电表故障`);
+      }
+    }
+
+    // 规则5: 月用电量异常
+    if (history.length >= 2) {
+      const prev = history[history.length - 2].reading_kwh || 0;
+      if (prev > 0) {
+        const monthlyConsumption = currentKwh - prev;
+        if (monthlyConsumption > MAX_MONTHLY) {
+          result.status = 'abnormal';
+          result.reasons.push(`月用电量异常(${monthlyConsumption.toFixed(0)} kWh)，超过上限${MAX_MONTHLY} kWh`);
+        }
+      }
+    }
+
+    // 生成建议
+    if (result.status === 'normal') {
+      result.suggestion = '读数正常，可记录存档';
+    } else if (result.reasons.some(r => r.includes('倒转'))) {
+      result.suggestion = '可能电表已更换或读数录入错误，建议人工核实电表现场照片';
+    } else if (result.reasons.some(r => r.includes('突增'))) {
+      result.suggestion = '可能存在漏电或大功率设备接入，建议现场排查';
+    } else if (result.reasons.some(r => r.includes('突降'))) {
+      result.suggestion = '可能电表更换或读数录入错误，建议人工核实';
+    } else if (result.reasons.some(r => r.includes('不变'))) {
+      result.suggestion = '可能电表故障或停用，建议现场检测';
+    } else if (result.status === 'unknown') {
+      result.suggestion = '建议先录入3次以上历史读数，建立基准';
+    } else {
+      result.suggestion = '建议人工核实识别结果';
+    }
+
+    return result;
+  }
+
+  /**
+   * 释放数据库内存
+   */
+  function releaseDatabase() {
+    if (dbHandle) {
+      try { dbHandle.close(); } catch (e) { /* ignore */ }
+      dbHandle = null;
+    }
+  }
+
+  // ── ETag 缓存 ──
+
+  function _loadEtagCache() {
+    if (dbEtagCache) return dbEtagCache;
+    try {
+      const raw = localStorage.getItem(ETAG_CACHE_KEY);
+      if (raw) {
+        dbEtagCache = JSON.parse(raw);
+        return dbEtagCache;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function _saveEtagCache(etag) {
+    dbEtagCache = { etag, timestamp: Date.now() };
+    try {
+      localStorage.setItem(ETAG_CACHE_KEY, JSON.stringify(dbEtagCache));
+    } catch (e) { /* ignore */ }
+  }
+
+  // ── 配置检查 ──
+
+  /**
+   * 检查 COS 是否已配置
+   * @returns {boolean}
+   */
+  function isCosConfigured() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+      const bucket = saved.cosBucket || COS_DEFAULTS.bucket;
+      const secretId = saved.cosSecretId || COS_DEFAULTS.secretId;
+      const secretKey = saved.cosSecretKey || COS_DEFAULTS.secretKey;
+      return !!(bucket && secretId && secretKey);
+    } catch (e) {
+      // 降级：检查内置默认值
+      return !!(COS_DEFAULTS.bucket && COS_DEFAULTS.secretId && COS_DEFAULTS.secretKey);
+    }
+  }
+  // exports
+  __mod['cos.js'].initCOS = initCOS;
+  __mod['cos.js'].batchUploadToCOS = batchUploadToCOS;
+  __mod['cos.js'].downloadDatabase = downloadDatabase;
+  __mod['cos.js'].checkDatabaseUpdate = checkDatabaseUpdate;
+  __mod['cos.js'].initSqlJS = initSqlJS;
+  __mod['cos.js'].queryMeterHistory = queryMeterHistory;
+  __mod['cos.js'].queryMeters = queryMeters;
+  __mod['cos.js'].queryLatestReading = queryLatestReading;
+  __mod['cos.js'].queryMeterRecords = queryMeterRecords;
+  __mod['cos.js'].queryDailyReadings = queryDailyReadings;
+  __mod['cos.js'].getDbStats = getDbStats;
+  __mod['cos.js'].detectAnomalyLocal = detectAnomalyLocal;
+  __mod['cos.js'].releaseDatabase = releaseDatabase;
+  __mod['cos.js'].isCosConfigured = isCosConfigured;
+  __mod['cos.js'].clearDatabaseCache = clearDatabaseCache;
+})();
+
+// ── ui/cloud.js ──
+__mod['ui/cloud.js'] = {};
+(function() {
+  // imports
+  const { initCOS, initSqlJS, downloadDatabase, queryMeters, queryMeterHistory, detectAnomalyLocal, getDbStats, releaseDatabase, isCosConfigured, checkDatabaseUpdate } = __mod['cos.js'];
+  const store = __mod['state.js'].default;
+  const { showToast } = __mod['ui/toast.js'];
+  const { closeModal } = __mod['ui/modal.js'];
+  // ============================================================
+  //  cloud.js — 云端数据查询（COS + sql.js）
+  // ============================================================
+
+
+
+
+
+  /**
+   * 渲染云端查询 Modal
+   */
+  function renderCloudQueryModal() {
+    return `
+      <div class="modal-title">🔍 云端数据查询</div>
+      <div id="cloudQueryContent">
+        <div style="text-align:center;padding:20px;color:var(--text2)">
+          <div class="spinner"></div>
+          <p style="margin-top:12px">正在连接云端数据库...</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-outline btn-block" onclick="window.closeModal()">关闭</button>
+      </div>
+    `;
+  }
+
+  /**
+   * 初始化云端查询（在 Modal 渲染后调用）
+   */
+  async function initCloudQuery() {
+    const container = document.getElementById('cloudQueryContent');
+    if (!container) return;
+
+    if (!isCosConfigured()) {
+      container.innerHTML = _renderNotConfigured();
+      return;
+    }
+
+    try {
+      // 初始化 COS
+      const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+      initCOS({
+        bucket: settings.cosBucket,
+        region: settings.cosRegion || 'ap-guangzhou',
+        secretId: settings.cosSecretId,
+        secretKey: settings.cosSecretKey,
+      });
+
+      // 下载数据库
+      container.innerHTML = _renderDownloadProgress(0);
+
+      const { stats, updated } = await downloadDatabase(function(pct) {
+        var bar = document.getElementById('historyProgressBar');
+        var txt = document.getElementById('historyProgressText');
+        var hint = document.getElementById('historyProgressHint');
+        if (pct < 0) {
+          if (bar) bar.style.width = '100%';
+          if (txt) txt.textContent = '正在初始化数据库引擎... (约30-60秒)';
+          if (hint) hint.textContent = 'sql.js WASM 编译 + 34MB 数据加载到内存';
+          return;
+        }
+        if (bar) bar.style.width = Math.round(pct) + '%';
+        if (txt) txt.textContent = '正在下载数据库... ' + Math.round(pct) + '%';
+      });
+
+      container.innerHTML = _renderMainPanel(stats, updated);
+      _bindEvents();
+    } catch (err) {
+      container.innerHTML = _renderError(err.message);
+    }
+  }
+
+  // ── 子面板渲染 ──
+
+  function _renderNotConfigured() {
+    return `
+      <div style="text-align:center;padding:24px;color:var(--text2)">
+        <div style="font-size:48px;margin-bottom:12px">☁️</div>
+        <p style="font-weight:500;margin-bottom:8px">COS 未配置</p>
+        <p style="font-size:13px">请先在「设置」页配置腾讯云 COS 参数<br>
+        (Bucket、Region、SecretId、SecretKey)</p>
+      </div>
+    `;
+  }
+
+  function _renderError(msg) {
+    return `
+      <div style="text-align:center;padding:24px;color:var(--danger)">
+        <div style="font-size:48px;margin-bottom:12px">⚠️</div>
+        <p style="font-weight:500;margin-bottom:8px">连接失败</p>
+        <p style="font-size:13px">${_esc(msg)}</p>
+        <p style="font-size:12px;color:var(--text2);margin-top:8px">
+          请确认: PC 端已执行 python cli.py sync 上传数据库
+        </p>
+      </div>
+    `;
+  }
+
+  function _renderMainPanel(stats, updated) {
+    const updateBadge = updated
+      ? '<span style="font-size:11px;color:var(--success)">● 已更新</span>'
+      : '<span style="font-size:11px;color:var(--text2)">● 已是最新</span>';
+
+    return `
+      <div style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span style="font-weight:600">📊 数据库概况</span>
+          ${updateBadge}
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;font-size:13px">
+          <div style="background:var(--bg);border-radius:8px;padding:10px;text-align:center">
+            <div style="font-size:20px;font-weight:700">${stats.meterCount}</div>
+            <div style="color:var(--text2)">电表数</div>
+          </div>
+          <div style="background:var(--bg);border-radius:8px;padding:10px;text-align:center">
+            <div style="font-size:20px;font-weight:700">${stats.recordCount}</div>
+            <div style="color:var(--text2)">记录数</div>
+          </div>
+          <div style="background:var(--bg);border-radius:8px;padding:10px;text-align:center">
+            <div style="font-size:14px;font-weight:600">${stats.latestSync || '-'}</div>
+            <div style="color:var(--text2)">最新记录</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 电表搜索 -->
+      <div style="margin-bottom:12px">
+        <div style="display:flex;gap:8px">
+          <input type="text" id="cloudSearchInput" placeholder="输入电表编号或厂家搜索..."
+            style="flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:var(--bg);color:var(--text)">
+          <button class="btn btn-primary btn-sm" id="cloudSearchBtn">搜索</button>
+        </div>
+      </div>
+
+      <!-- 搜索结果 -->
+      <div id="cloudSearchResults" style="max-height:300px;overflow-y:auto">
+        <p style="font-size:13px;color:var(--text2);text-align:center;padding:16px">
+          输入电表编号搜索，或点击「搜索」查看全部电表
+        </p>
+      </div>
+    `;
+  }
+
+  function _renderMeterList(meters) {
+    if (!meters.length) {
+      return `<p style="font-size:13px;color:var(--text2);text-align:center;padding:16px">未找到匹配的电表</p>`;
+    }
+
+    return meters.map(m => `
+      <div class="result-item" onclick="window._cloudShowHistory('${_esc(m.meter_number)}')" style="cursor:pointer">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div>
+            <div style="font-weight:500">🔌 ${_esc(m.meter_number)}</div>
+            <div style="font-size:12px;color:var(--text2)">${_esc(m.manufacturer || '未知厂家')} ${m.install_date ? '· ' + m.install_date : ''}</div>
+          </div>
+          <span style="font-size:12px;color:var(--text2)">${m.address ? '📍 ' + _esc(m.address) : ''}</span>
+        </div>
+      </div>
+    `).join('');
+  }
+
+  function _renderHistoryPanel(meterNumber, history) {
+    if (!history.length) {
+      return `
+        <div style="margin-top:8px">
+          <div style="font-weight:600;margin-bottom:8px">📋 ${_esc(meterNumber)} — 历史读数</div>
+          <p style="font-size:13px;color:var(--text2);text-align:center;padding:16px">暂无历史记录</p>
+          <button class="btn btn-outline btn-sm btn-block" onclick="window._cloudBackToList()">← 返回列表</button>
+        </div>
+      `;
+    }
+
+    const rows = history.map((h, i) => {
+      const date = h.reading_date || '-';
+      const kwh = h.reading_kwh != null ? Number(h.reading_kwh).toFixed(1) : '-';
+      const consumption = h.consumption_kwh != null
+        ? `<span style="color:var(--text2)">用电 ${Number(h.consumption_kwh).toFixed(1)} kWh</span>`
+        : '';
+
+      return `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px">
+          <span>📅 ${date}</span>
+          <span style="font-weight:600;font-family:monospace">${kwh} kWh</span>
+          <span>${consumption}</span>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div style="margin-top:8px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span style="font-weight:600">📋 ${_esc(meterNumber)} — 历史读数</span>
+          <button class="btn btn-outline btn-sm" onclick="window._cloudBackToList()">← 返回</button>
+        </div>
+        <div style="max-height:260px;overflow-y:auto">${rows}</div>
+        <button class="btn btn-outline btn-sm btn-block" style="margin-top:8px"
+          onclick="window._cloudCheckAnomaly('${_esc(meterNumber)}')">🔬 离线异常检测</button>
+      </div>
+    `;
+  }
+
+  function _renderAnomalyResult(meterNumber, result) {
+    const statusIcon = result.status === 'normal' ? '✅' : result.status === 'abnormal' ? '🚨' : 'ℹ️';
+    const statusText = result.status === 'normal' ? '正常' : result.status === 'abnormal' ? '异常' : '未知';
+    const bgColor = result.status === 'normal' ? '#e8f5e9' : result.status === 'abnormal' ? '#fbe9e7' : '#fff3e0';
+
+    const reasonsHtml = result.reasons.length
+      ? result.reasons.map(r => `<div style="margin-top:4px">• ${_esc(r)}</div>`).join('')
+      : '';
+
+    return `
+      <div style="margin-top:12px;padding:12px;background:${bgColor};border-radius:8px;font-size:13px">
+        <div style="font-weight:600;margin-bottom:4px">${statusIcon} 离线异常检测: ${statusText}</div>
+        ${result.lastReading != null ? `<div style="color:var(--text2)">上次读数: ${Number(result.lastReading).toFixed(1)} kWh (${result.lastDate || ''})</div>` : ''}
+        ${reasonsHtml ? `<div style="color:var(--danger);margin-top:4px">${reasonsHtml}</div>` : ''}
+        ${result.suggestion ? `<div style="color:var(--text2);margin-top:4px">💡 ${_esc(result.suggestion)}</div>` : ''}
+      </div>
+      <button class="btn btn-outline btn-sm btn-block" style="margin-top:8px" onclick="window._cloudBackToList()">← 返回列表</button>
+    `;
+  }
+
+  // ── 事件绑定 ──
+
+  function _bindEvents() {
+    const searchBtn = document.getElementById('cloudSearchBtn');
+    const searchInput = document.getElementById('cloudSearchInput');
+
+    const doSearch = () => {
+      const keyword = searchInput?.value || '';
+      const meters = queryMeters(keyword);
+      const resultsEl = document.getElementById('cloudSearchResults');
+      if (resultsEl) {
+        resultsEl.innerHTML = _renderMeterList(meters);
+      }
+    };
+
+    if (searchBtn) searchBtn.addEventListener('click', doSearch);
+    if (searchInput) searchInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') doSearch();
+    });
+  }
+
+  // ── 窗口回调 ──
+
+  window._cloudShowHistory = function (meterNumber) {
+    const history = queryMeterHistory(meterNumber);
+    const resultsEl = document.getElementById('cloudSearchResults');
+    if (resultsEl) {
+      resultsEl.innerHTML = _renderHistoryPanel(meterNumber, history);
+    }
+  };
+
+  window._cloudBackToList = function () {
+    const meters = queryMeters('');
+    const resultsEl = document.getElementById('cloudSearchResults');
+    if (resultsEl) {
+      resultsEl.innerHTML = _renderMeterList(meters);
+    }
+  };
+
+  window._cloudCheckAnomaly = function (meterNumber) {
+    const latest = queryMeterHistory(meterNumber, 1);
+    if (!latest.length) {
+      showToast('无历史数据，无法进行异常检测');
+      return;
+    }
+    const currentKwh = latest[0].reading_kwh;
+    const result = detectAnomalyLocal(meterNumber, currentKwh);
+    const resultsEl = document.getElementById('cloudSearchResults');
+    if (resultsEl) {
+      resultsEl.innerHTML = _renderAnomalyResult(meterNumber, result);
+    }
+  };
+
+  // ── 工具函数 ──
+
+  function _esc(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function _renderDownloadProgress(pct) {
+    return '<div style="text-align:center;padding:20px;color:var(--text2)">'
+      + '<div class="spinner"></div>'
+      + '<p style="margin-top:12px" id="historyProgressText">正在下载数据库... ' + Math.round(pct) + '%</p>'
+      + '<p style="font-size:11px;color:var(--text2);margin-top:4px" id="historyProgressHint">数据库约 34MB，首次下载约需 1-3 分钟</p>'
+      + '<div style="width:80%;max-width:300px;height:6px;background:var(--border);border-radius:3px;margin:12px auto 0;overflow:hidden">'
+      + '<div id="historyProgressBar" style="width:' + Math.round(pct) + '%;height:100%;background:var(--primary);border-radius:3px;transition:width .3s"></div>'
+      + '</div></div>';
+  }
+  // exports
+  __mod['ui/cloud.js'].renderCloudQueryModal = renderCloudQueryModal;
+  __mod['ui/cloud.js'].initCloudQuery = initCloudQuery;
+})();
+
+// ── ui/query.js ──
+__mod['ui/query.js'] = {};
+(function() {
+  const { initCOS, downloadDatabase, queryMeterRecords, queryDailyReadings, getDbStats, isCosConfigured, clearDatabaseCache } = __mod['cos.js'];
+  const store = __mod['state.js'].default;
+  const { showToast } = __mod['ui/toast.js'];
+
+  let currentTab = 'records';
+  let lastRecordsResult = null;
+  let lastBillingResult = null;
+  let _inited = false;
+
+  function escHtml(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function renderDownloadProgress(pct) {
+    return '<div style="text-align:center;padding:20px;color:var(--text2)">'
+      + '<div class="spinner"></div>'
+      + '<p style="margin-top:12px" id="queryProgressText">正在下载数据库... ' + Math.round(pct) + '%</p>'
+      + '<p style="font-size:11px;color:var(--text2);margin-top:4px" id="queryProgressHint">数据库约 34MB，首次下载约需 1-3 分钟</p>'
+      + '<div style="width:80%;max-width:300px;height:6px;background:var(--border);border-radius:3px;margin:12px auto 0;overflow:hidden">'
+      + '<div id="queryProgressBar" style="width:' + Math.round(pct) + '%;height:100%;background:var(--primary);border-radius:3px;transition:width .3s"></div>'
+      + '</div></div>';
+  }
+
+  window._retryQuery = function() {
+    _inited = false;
+    lastRecordsResult = null;
+    lastBillingResult = null;
+    initQuery();
+  };
+
+  async function initQuery() {
+    if (_inited) return;
+    _inited = true;
+    const container = document.getElementById('queryContent');
+    if (!container) return;
+    if (!isCosConfigured()) {
+      container.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text2)"><div style="font-size:48px;margin-bottom:12px">☁️</div><p style="font-weight:500;margin-bottom:8px">COS 未配置</p><p style="font-size:13px">请先在「设置」页配置腾讯云 COS 参数</p></div>';
+      return;
+    }
+    try {
+      const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+      initCOS({ bucket: settings.cosBucket || undefined, region: settings.cosRegion || undefined, secretId: settings.cosSecretId || undefined, secretKey: settings.cosSecretKey || undefined });
+      container.innerHTML = renderDownloadProgress(0);
+      const { stats, updated } = await downloadDatabase(function(pct) {
+        var bar = document.getElementById('queryProgressBar');
+        var txt = document.getElementById('queryProgressText');
+        var hint = document.getElementById('queryProgressHint');
+        if (pct < 0) {
+          if (bar) bar.style.width = '100%';
+          if (txt) txt.textContent = '正在初始化数据库引擎... (约30-60秒)';
+          if (hint) hint.textContent = 'sql.js WASM 编译 + 34MB 数据加载到内存';
+          return;
+        }
+        if (bar) bar.style.width = Math.round(pct) + '%';
+        if (txt) txt.textContent = '正在下载数据库... ' + Math.round(pct) + '%';
+      });
+      container.innerHTML = renderMainPanel(stats, updated);
+      bindEvents();
+    } catch (err) {
+      var msg = escHtml(err.message);
+      var hint = msg.indexOf('no such table') !== -1
+        ? '<p style="font-size:12px;color:var(--text2);margin-top:8px">💡 数据库表缺失，请在 PC 端运行 <code>python cli.py sync</code><br>首次运行会自动建表并同步数据到云端</p>'
+        : '<p style="font-size:12px;color:var(--text2);margin-top:8px">💡 请确认 PC 端已运行 <code>python cli.py sync</code> 同步数据库<br>如刚运行过 sync，请等待 1-2 分钟后点击刷新</p>'
+        + '<button class="btn btn-outline btn-sm" style="margin-top:12px" onclick="window._retryQuery()">🔄 重试</button>';
+      container.innerHTML = '<div style="text-align:center;padding:24px;color:var(--danger)"><div style="font-size:48px;margin-bottom:12px">⚠️</div><p style="font-weight:500">数据库加载失败</p><p style="font-size:13px;margin-top:4px">' + msg + '</p>' + hint + '</div>';
+    }
+  }
+
+  function renderMainPanel(stats, updated) {
+    var badge = updated ? '<span style="font-size:11px;color:var(--success)">● 已更新</span>' : '<span style="font-size:11px;color:var(--text2)">● 缓存命中</span>';
+    return '<div style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><span style="font-weight:600">📊 云端数据库</span>' + badge + '</div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;font-size:12px"><div style="background:var(--bg);border-radius:6px;padding:8px;text-align:center"><div style="font-size:18px;font-weight:700">' + stats.meterCount + '</div><div style="color:var(--text2)">电表数</div></div><div style="background:var(--bg);border-radius:6px;padding:8px;text-align:center"><div style="font-size:18px;font-weight:700">' + stats.recordCount + '</div><div style="color:var(--text2)">抄表记录</div></div><div style="background:var(--bg);border-radius:6px;padding:8px;text-align:center"><div style="font-size:12px;font-weight:600">' + (stats.latestSync || '-') + '</div><div style="color:var(--text2)">最新记录</div></div></div></div>'
+      + '<div style="display:flex;gap:6px;margin-bottom:6px"><button class="btn btn-outline btn-sm" id="queryRefreshDbBtn" style="font-size:12px">🔄 刷新数据库</button><span style="font-size:10px;color:var(--text2);line-height:28px">数据异常时点击</span></div>'
+      + '<div style="display:flex;gap:0;margin-bottom:12px;border-radius:8px;overflow:hidden;border:1px solid var(--border)"><button class="query-tab-btn active" data-tab="records" style="flex:1;padding:10px;border:none;background:var(--primary);color:#fff;font-size:14px;font-weight:600;cursor:pointer">📋 抄表记录</button><button class="query-tab-btn" data-tab="billing" style="flex:1;padding:10px;border:none;background:transparent;color:var(--text);font-size:14px;font-weight:600;cursor:pointer">💰 缴费查询</button></div>'
+      + '<div id="queryPanelRecords"><div style="display:flex;gap:8px"><input type="text" id="recordsMeterInput" placeholder="输入电表编号..." style="flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:var(--bg);color:var(--text)"><button class="btn btn-primary" id="recordsSearchBtn" style="white-space:nowrap">查询</button></div><p style="font-size:11px;color:var(--text2);margin-top:4px">查询电表的历史抄表记录（时间 + 止度）</p></div>'
+      + '<div id="queryPanelBilling" style="display:none"><div style="display:flex;gap:8px;margin-bottom:6px"><input type="text" id="billingMeterInput" placeholder="输入电表编号..." style="flex:1;padding:8px 12px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:var(--bg);color:var(--text)"></div><div style="display:flex;gap:8px;align-items:center"><input type="date" id="billingStartDate" value="2024-01-01" style="flex:1;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text)"><span style="color:var(--text2)">至</span><input type="date" id="billingEndDate" value="' + new Date().toISOString().slice(0,10) + '" style="flex:1;padding:8px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text)"><button class="btn btn-primary" id="billingSearchBtn" style="white-space:nowrap">统计</button></div><p style="font-size:11px;color:var(--text2);margin-top:4px">统计电表在时间范围内的每日缴费度数合计</p></div>'
+      + '<div id="queryResultArea"></div>';
+  }
+
+  function bindEvents() {
+    document.querySelectorAll('.query-tab-btn').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        var tab = btn.dataset.tab;
+        currentTab = tab;
+        document.querySelectorAll('.query-tab-btn').forEach(function(b) { b.style.background = 'transparent'; b.style.color = 'var(--text)'; b.classList.remove('active'); });
+        btn.style.background = 'var(--primary)'; btn.style.color = '#fff'; btn.classList.add('active');
+        document.getElementById('queryPanelRecords').style.display = tab === 'records' ? '' : 'none';
+        document.getElementById('queryPanelBilling').style.display = tab === 'billing' ? '' : 'none';
+        var ra = document.getElementById('queryResultArea');
+        if (tab === 'records' && lastRecordsResult) { ra.innerHTML = lastRecordsResult; }
+        else if (tab === 'billing' && lastBillingResult) { ra.innerHTML = lastBillingResult; }
+        else { ra.innerHTML = ''; }
+      });
+    });
+    var rb = document.getElementById('recordsSearchBtn'), ri = document.getElementById('recordsMeterInput');
+    if (rb) rb.addEventListener('click', doRecordsQuery);
+    if (ri) ri.addEventListener('keydown', function(e) { if (e.key === 'Enter') doRecordsQuery(); });
+    var bb = document.getElementById('billingSearchBtn'), bi = document.getElementById('billingMeterInput');
+    if (bb) bb.addEventListener('click', doBillingQuery);
+    if (bi) bi.addEventListener('keydown', function(e) { if (e.key === 'Enter') doBillingQuery(); });
+    var refreshBtn = document.getElementById('queryRefreshDbBtn');
+    if (refreshBtn) refreshBtn.addEventListener('click', doRefreshDatabase);
+  }
+
+  async function doRefreshDatabase() {
+    var ra = document.getElementById('queryResultArea');
+    ra.innerHTML = '<div style="text-align:center;padding:16px;color:var(--text2)"><div class="spinner"></div><p>正在清除缓存并重新下载...</p></div>';
+    clearDatabaseCache();
+    _inited = false;
+    lastRecordsResult = null;
+    lastBillingResult = null;
+    var container = document.getElementById('queryContent');
+    container.innerHTML = renderDownloadProgress(0);
+    try {
+      const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+      initCOS({ bucket: settings.cosBucket || undefined, region: settings.cosRegion || undefined, secretId: settings.cosSecretId || undefined, secretKey: settings.cosSecretKey || undefined });
+      const { stats, updated } = await downloadDatabase(function(pct) {
+        var bar = document.getElementById('queryProgressBar');
+        var txt = document.getElementById('queryProgressText');
+        var hint = document.getElementById('queryProgressHint');
+        if (pct < 0) {
+          if (bar) bar.style.width = '100%';
+          if (txt) txt.textContent = '正在初始化数据库引擎... (约30-60秒)';
+          if (hint) hint.textContent = 'sql.js WASM 编译 + 34MB 数据加载到内存';
+          return;
+        }
+        if (bar) bar.style.width = Math.round(pct) + '%';
+        if (txt) txt.textContent = '正在重新下载数据库... ' + Math.round(pct) + '%';
+      });
+      container.innerHTML = renderMainPanel(stats, updated);
+      bindEvents();
+      showToast('数据库已刷新');
+    } catch (err) {
+      const msg = escHtml(err.message);
+      container.innerHTML = '<div style="text-align:center;padding:24px;color:var(--danger)"><div style="font-size:48px;margin-bottom:12px">⚠️</div><p style="font-weight:500">数据库加载失败</p><p style="font-size:13px;margin-top:4px">' + msg + '</p><p style="font-size:12px;color:var(--text2);margin-top:8px">💡 请确认 PC 端已运行 <code>python cli.py sync</code> 同步数据库</p><button class="btn btn-outline btn-sm" style="margin-top:12px" onclick="window._retryQuery()">🔄 重试</button></div>';
+    }
+  }
+
+  function doRecordsQuery() {
+    var input = document.getElementById('recordsMeterInput');
+    var meterNo = (input && input.value || '').trim();
+    if (!meterNo) { showToast('请输入电表编号'); return; }
+    var ra = document.getElementById('queryResultArea');
+    ra.innerHTML = '<div style="text-align:center;padding:16px;color:var(--text2)"><div class="spinner"></div><p>查询中...</p></div>';
+    try {
+      var records = queryMeterRecords(meterNo, 200);
+      lastRecordsResult = renderRecordsResult(meterNo, records);
+      ra.innerHTML = lastRecordsResult;
+    } catch (e) {
+      ra.innerHTML = '<p style="color:var(--danger);text-align:center;padding:16px">查询失败: ' + escHtml(e.message) + '</p>';
+    }
+  }
+
+  function doBillingQuery() {
+    var mi = document.getElementById('billingMeterInput'), si = document.getElementById('billingStartDate'), ei = document.getElementById('billingEndDate');
+    var meterNo = (mi && mi.value || '').trim(), startDate = si && si.value || '2024-01-01', endDate = ei && ei.value || new Date().toISOString().slice(0,10);
+    if (!meterNo) { showToast('请输入电表编号'); return; }
+    if (startDate > endDate) { showToast('起始日期不能晚于结束日期'); return; }
+    var ra = document.getElementById('queryResultArea');
+    ra.innerHTML = '<div style="text-align:center;padding:16px;color:var(--text2)"><div class="spinner"></div><p>统计中...</p></div>';
+    try {
+      var result = queryDailyReadings(meterNo, startDate, endDate);
+      lastBillingResult = renderBillingResult(meterNo, startDate, endDate, result);
+      ra.innerHTML = lastBillingResult;
+    } catch (e) {
+      ra.innerHTML = '<p style="color:var(--danger);text-align:center;padding:16px">查询失败: ' + escHtml(e.message) + '</p>';
+    }
+  }
+
+  function renderRecordsResult(meterNo, records) {
+    if (!records.length) return '<div style="margin-top:12px;text-align:center;padding:20px;color:var(--text2)"><div style="font-size:36px">📭</div><p style="margin-top:8px">未找到「' + escHtml(meterNo) + '」的抄表记录</p></div>';
+    var totalKwh = null;
+    if (records.length >= 2) { totalKwh = (Number(records[0].reading_value) - Number(records[records.length-1].reading_value)).toFixed(1); }
+    var rows = records.map(function(r) { return '<tr><td style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:13px">📅 ' + (r.reading_date||'-') + '</td><td style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:15px;font-family:monospace;font-weight:600;text-align:right">' + Number(r.reading_value).toFixed(1) + ' kWh</td></tr>'; }).join('');
+    return '<div style="margin-top:12px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><span style="font-weight:600">📋 ' + escHtml(meterNo) + ' — ' + records.length + ' 条记录</span>' + (totalKwh != null ? '<span style="font-size:12px;color:var(--text2)">累计用电: ' + totalKwh + ' kWh</span>' : '') + '</div><div style="max-height:320px;overflow-y:auto;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse"><thead><tr style="background:var(--bg);font-size:12px;color:var(--text2)"><th style="padding:8px 10px;text-align:left">抄表时间</th><th style="padding:8px 10px;text-align:right">抄表止度</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  function renderBillingResult(meterNo, startDate, endDate, result) {
+    if (!result.daily.length) return '<div style="margin-top:12px;text-align:center;padding:20px;color:var(--text2)"><div style="font-size:36px">📭</div><p style="margin-top:8px">未找到「' + escHtml(meterNo) + '」在 ' + startDate + ' ~ ' + endDate + ' 的缴费记录</p></div>';
+    var dayGroups = [];
+    for (var i = 0; i < result.daily.length; i += 7) { dayGroups.push(result.daily.slice(i, i+7)); }
+    var rows = dayGroups.map(function(group) {
+      var cells = group.map(function(d) { return '<td style="padding:6px 8px;text-align:center;border-bottom:1px solid var(--border);font-size:12px"><div style="color:var(--text2);font-size:10px">' + d.date.slice(5) + '</div><div style="font-weight:600;font-family:monospace;font-size:13px;margin-top:2px">' + (d.value != null ? Number(d.value).toFixed(1) : '-') + '</div></td>'; }).join('');
+      return '<tr>' + cells + '</tr>';
+    }).join('');
+    return '<div style="margin-top:12px"><div style="margin-bottom:8px"><span style="font-weight:600">💰 ' + escHtml(meterNo) + '</span><span style="font-size:12px;color:var(--text2);margin-left:8px">' + startDate + ' ~ ' + endDate + '</span></div><div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px"><div style="background:var(--bg);border-radius:8px;padding:10px;text-align:center"><div style="font-size:11px;color:var(--text2)">缴费天数</div><div style="font-size:20px;font-weight:700">' + result.daily.length + '</div></div><div style="background:var(--bg);border-radius:8px;padding:10px;text-align:center"><div style="font-size:11px;color:var(--text2)">日均度数</div><div style="font-size:18px;font-weight:700">' + (result.total / result.daily.length).toFixed(1) + '</div></div><div style="background:var(--primary-light, #e3f2fd);border-radius:8px;padding:10px;text-align:center"><div style="font-size:11px;color:var(--primary)">缴费合计</div><div style="font-size:20px;font-weight:700;color:var(--primary)">' + result.total + '</div></div></div><div style="max-height:300px;overflow:auto;border:1px solid var(--border);border-radius:8px"><table style="width:100%;border-collapse:collapse"><tbody>' + rows + '</tbody></table></div><p style="font-size:11px;color:var(--text2);margin-top:4px;text-align:center">单位: kWh | 显示期间有缴费数据的天数</p></div>';
+  }
+
+  __mod['ui/query.js'].initQuery = initQuery;
+})();
+
 // ── ui/results.js ──
 __mod['ui/results.js'] = {};
 (function() {
@@ -2121,11 +3489,15 @@ __mod['ui/results.js'] = {};
   const { renderResultCard, renderResultDetail, renderEditForm, renderExportModal } = __mod['ui/result-card.js'];
   const { showToast } = __mod['ui/toast.js'];
   const { showModal, closeModal } = __mod['ui/modal.js'];
-  const { saveResults } = __mod['store.js'];
-  const { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getLocalExcelBase64, clearLocalExcel, getExcelRecordCount } = __mod['export.js'];
+  const { saveResults, getUnsyncedRecords, saveCosSyncState } = __mod['store.js'];
+  const { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getExcelRecordCount } = __mod['export.js'];
+  const { initCOS, batchUploadToCOS, isCosConfigured } = __mod['cos.js'];
+  const { renderCloudQueryModal, initCloudQuery } = __mod['ui/cloud.js'];
   // ============================================================
   //  results.js — 结果页：搜索 + 排序 + 列表 + 编辑/删除/导出
   // ============================================================
+
+
 
 
 
@@ -2163,40 +3535,88 @@ __mod['ui/results.js'] = {};
       });
     }
 
-    // 上传按钮
-    const uploadBtn = document.getElementById('resultsUpload');
-    if (uploadBtn) {
-      uploadBtn.addEventListener('click', () => {
-        const base64 = getLocalExcelBase64();
-        if (!base64) { showToast('暂无 Excel 数据可上传'); return; }
-        const serverUrl = store.get('serverUrl') || '';
-        if (!serverUrl) { showToast('请先在设置中配置服务器地址'); return; }
+    // COS 上传按钮
+    const cosUploadBtn = document.getElementById('resultsCosUploadBtn');
+    if (cosUploadBtn) {
+      cosUploadBtn.addEventListener('click', async () => {
+        if (!isCosConfigured()) {
+          showToast('请先在设置中配置 COS（Bucket + SecretId/SecretKey）');
+          return;
+        }
 
-        uploadBtn.disabled = true;
-        uploadBtn.textContent = '⏳ 上传中...';
+        const records = getUnsyncedRecords();
+        if (!records.length) {
+          showToast('没有待上传的记录');
+          return;
+        }
 
-        fetch(`${serverUrl}/api/records/upload`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ excel_data: base64, filename: '电表识别记录.xlsx' }),
-        })
-          .then(resp => resp.json())
-          .then(data => {
-            if (data.ok) {
-              showToast(`上传成功！${data.count || ''} 条记录已同步`);
-            } else {
-              showToast(`上传失败: ${data.error || '未知错误'}`);
-            }
-          })
-          .catch(err => {
-            showToast(`上传失败: ${err.message}`);
-          })
-          .finally(() => {
-            uploadBtn.disabled = false;
-            uploadBtn.textContent = '☁ 上传';
+        cosUploadBtn.disabled = true;
+        const origText = cosUploadBtn.textContent;
+
+        try {
+          const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+          initCOS({
+            bucket: settings.cosBucket || undefined,
+            region: settings.cosRegion || undefined,
+            secretId: settings.cosSecretId || undefined,
+            secretKey: settings.cosSecretKey || undefined,
           });
+
+          const phoneNumber = settings.phoneNumber || 'unknown';
+
+          cosUploadBtn.textContent = '⏳ 上传中...';
+          const result = await batchUploadToCOS(records, phoneNumber, (cur, total) => {
+            cosUploadBtn.textContent = `⏳ ${cur}/${total}`;
+          });
+
+          showToast(`上传完成: ${result.success} 成功, ${result.failed} 失败`);
+
+          // 标记已上传
+          const syncState = store.get('cosSyncState') || { lastUploadTs: null, uploadedIds: [] };
+          syncState.uploadedIds = [...new Set([...syncState.uploadedIds, ...records.map(r => r.id)])];
+          syncState.lastUploadTs = new Date().toISOString();
+          saveCosSyncState(syncState);
+
+          _updateSyncBadge();
+        } catch (err) {
+          // 捕获详细错误信息用于调试
+          const errInfo = {
+            time: new Date().toISOString(),
+            message: err.message || String(err),
+            code: err.code || err.statusCode || '',
+            error: err.error || '',
+            stack: (err.stack || '').slice(0, 500),
+            cosBucket: settings.cosBucket || 'default',
+            cosRegion: settings.cosRegion || 'default',
+          };
+          try {
+            localStorage.setItem('_meter_cos_last_error', JSON.stringify(errInfo));
+          } catch (e) { /* ignore */ }
+          console.error('COS upload error:', errInfo);
+          showToast(`COS 上传失败: ${err.message}`);
+        } finally {
+          cosUploadBtn.disabled = false;
+          cosUploadBtn.textContent = origText;
+        }
       });
     }
+
+    // COS 云端查询按钮
+    const cosQueryBtn = document.getElementById('resultsCosQueryBtn');
+    if (cosQueryBtn) {
+      cosQueryBtn.addEventListener('click', () => {
+        if (!isCosConfigured()) {
+          showToast('请先在设置中配置 COS');
+          return;
+        }
+        showModal(renderCloudQueryModal());
+        // 延迟初始化（等 Modal 渲染完成）
+        setTimeout(() => initCloudQuery(), 100);
+      });
+    }
+
+    // 更新 COS 同步状态徽章
+    _updateSyncBadge();
 
     // 导出按钮
     const exportBtn = document.getElementById('resultsExport');
@@ -2348,6 +3768,29 @@ __mod['ui/results.js'] = {};
     showToast('已清空全部记录');
   };
 
+  // ── COS 同步状态徽章 ──
+
+  function _updateSyncBadge() {
+    const badge = document.getElementById('cosSyncBadge');
+    if (!badge) return;
+
+    if (!isCosConfigured()) {
+      badge.style.display = 'none';
+      return;
+    }
+
+    const unsynced = getUnsyncedRecords();
+    if (unsynced.length > 0) {
+      badge.textContent = `${unsynced.length} 条待上传`;
+      badge.style.display = '';
+      badge.style.color = 'var(--warn)';
+    } else {
+      badge.textContent = '☁ 已同步';
+      badge.style.display = '';
+      badge.style.color = 'var(--success)';
+    }
+  }
+
   window._doExport = function (format) {
     closeModal();
     const results = store.get('results') || [];
@@ -2370,7 +3813,7 @@ __mod['ui/settings.js'] = {};
 (function() {
   // imports
   const store = __mod['state.js'].default;
-  const { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS } = __mod['config.js'];
+  const { PROVIDERS, DEFAULT_PROMPT, VERIFIER_DEFAULTS, COS_DEFAULTS } = __mod['config.js'];
   const persistSettings = __mod['store.js'].saveSettings;
   const { loadSettings } = __mod['store.js'];
   const { showToast } = __mod['ui/toast.js'];
@@ -2386,6 +3829,7 @@ __mod['ui/settings.js'] = {};
     populateProviderSelect();
     renderProviderFields();
     renderVerifierFields();
+    renderCOSFields();
     loadPrompt();
   }
 
@@ -2533,6 +3977,66 @@ __mod['ui/settings.js'] = {};
     }
   };
 
+  // ── COS 配置回调 ──
+
+  function renderCOSFields() {
+    const container = document.getElementById('cosSettingsFields');
+    if (!container) return;
+
+    const saved = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+    const bucket = saved.cosBucket || COS_DEFAULTS.bucket;
+    const region = saved.cosRegion || COS_DEFAULTS.region;
+    const secretId = saved.cosSecretId || COS_DEFAULTS.secretId;
+    const secretKey = saved.cosSecretKey || COS_DEFAULTS.secretKey;
+    const phoneNumber = saved.phoneNumber || COS_DEFAULTS.phoneNumber || '';
+
+    // 同步到 store
+    store.set('cosConfig', { bucket, region, secretId, secretKey, phoneNumber });
+
+    let html = `<div class="form-group">
+      <label>COS Bucket</label>
+      <input type="text" id="settingsCosBucket" value="${escapeHtml(bucket)}"
+             placeholder="mybucket-1250000000" onchange="window._onCosSettingsChange()">
+    </div>
+    <div class="form-group">
+      <label>Region（区域）</label>
+      <input type="text" id="settingsCosRegion" value="${escapeHtml(region)}"
+             placeholder="ap-guangzhou" onchange="window._onCosSettingsChange()">
+    </div>
+    <div class="form-group">
+      <label>SecretId</label>
+      <input type="password" id="settingsCosSecretId" value="${escapeHtml(secretId)}"
+             placeholder="COS SecretId" onchange="window._onCosSettingsChange()">
+    </div>
+    <div class="form-group">
+      <label>SecretKey</label>
+      <input type="password" id="settingsCosSecretKey" value="${escapeHtml(secretKey)}"
+             placeholder="COS SecretKey" onchange="window._onCosSettingsChange()">
+    </div>
+    <div class="form-group">
+      <label>手机号码（用于文件区分）</label>
+      <input type="tel" id="settingsPhoneNumber" value="${escapeHtml(phoneNumber)}"
+             placeholder="如: 13800138000" onchange="window._onCosSettingsChange()">
+    </div>
+    <p style="font-size:11px;color:var(--text2);margin-top:4px">
+      ☁ 配置 COS 后可批量上传识别结果至云端，并离线查询数据库<br>
+      ⚠ 密钥已内置默认值，无需额外配置即可使用
+    </p>`;
+
+    container.innerHTML = html;
+  }
+
+  window._onCosSettingsChange = function () {
+    const bucket = document.getElementById('settingsCosBucket')?.value || '';
+    const region = document.getElementById('settingsCosRegion')?.value || 'ap-guangzhou';
+    const secretId = document.getElementById('settingsCosSecretId')?.value || '';
+    const secretKey = document.getElementById('settingsCosSecretKey')?.value || '';
+    const phoneNumber = document.getElementById('settingsPhoneNumber')?.value || '';
+
+    store.set('cosConfig', { bucket, region, secretId, secretKey, phoneNumber });
+    persistAll();
+  };
+
   // ── 窗口回调 ──
 
   window._onSettingsChange = function () {
@@ -2591,6 +4095,7 @@ __mod['ui/settings.js'] = {};
   const _origPersistAll = persistAll;
   persistAll = function () {
     const promptEl = document.getElementById('settingsPromptEditor');
+    const cosConfig = store.get('cosConfig') || {};
     const data = {
       apiKeys: store.get('apiKeys'),
       secretKeys: store.get('secretKeys'),
@@ -2599,6 +4104,11 @@ __mod['ui/settings.js'] = {};
       model: store.get('model'),
       verifierProvider: store.get('verifierProvider'),
       verifierModel: store.get('verifierModel'),
+      cosBucket: cosConfig.bucket || '',
+      cosRegion: cosConfig.region || 'ap-guangzhou',
+      cosSecretId: cosConfig.secretId || '',
+      cosSecretKey: cosConfig.secretKey || '',
+      phoneNumber: cosConfig.phoneNumber || '',
       prompt: promptEl ? promptEl.value : DEFAULT_PROMPT,
     };
     try {
@@ -2654,7 +4164,7 @@ __mod['app.js'] = {};
   // imports
   const store = __mod['state.js'].default;
   const { DEFAULT_PROMPT, PROVIDERS } = __mod['config.js'];
-  const { loadSettings, loadResults } = __mod['store.js'];
+  const { loadSettings, loadResults, loadCosSyncState } = __mod['store.js'];
   const { applyTheme, toggleTheme } = __mod['ui/theme.js'];
   const { initModal, closeModal } = __mod['ui/modal.js'];
   const { initNav, switchPage } = __mod['ui/nav.js'];
@@ -2662,9 +4172,10 @@ __mod['app.js'] = {};
   const { initResults } = __mod['ui/results.js'];
   const { initSettings } = __mod['ui/settings.js'];
   const { initReport } = __mod['ui/report.js'];
+  const { initQuery } = __mod['ui/query.js'];
   const { showToast } = __mod['ui/toast.js'];
   // ============================================================
-  //  app.js — v3.0 启动引导
+  //  app.js — v3.1 启动引导
   // ============================================================
 
 
@@ -2684,6 +4195,7 @@ __mod['app.js'] = {};
     // 1. 加载持久化数据
     loadSettings();
     loadResults();
+    loadCosSyncState();
 
     // 2. 应用主题
     applyTheme();
@@ -2730,6 +4242,7 @@ __mod['app.js'] = {};
   // ── 启动 ──
 
   let _booted = false;
+  let _queryInited = false;
 
   function boot() {
     if (_booted) return;
@@ -2739,6 +4252,10 @@ __mod['app.js'] = {};
     document.querySelectorAll('.nav button[data-tab]').forEach(btn => {
       btn.addEventListener('click', () => {
         switchPage(btn.dataset.tab);
+        if (btn.dataset.tab === 'query' && !_queryInited) {
+          _queryInited = true;
+          initQuery();
+        }
       });
     });
     init();

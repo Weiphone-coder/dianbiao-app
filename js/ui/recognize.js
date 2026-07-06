@@ -11,7 +11,7 @@ import { showToast } from './toast.js';
 import { showModal, closeModal } from './modal.js';
 import { saveResults } from '../store.js';
 import { renderResultDetail, renderEditForm } from './result-card.js';
-import { callDualAI, buildMessages, validateMeterReading } from '../providers.js';
+import { callDualAI, buildMessages } from '../providers.js';
 import { compressImage, getBase64 } from '../image-utils.js';
 import { exportCSV, exportJSON, exportTXT, appendToLocalExcel } from '../export.js';
 
@@ -176,16 +176,25 @@ async function startBatchRecognition() {
       store.set('results', [...results]);
       success++;
 
-      // 服务端异常校验
+      // COS 自动上传（若已配置）：将识别结果以 TXT 形式上传到云端 pending/
+      // 不上传照片到 COS（节省流量），仅上传 TXT 记录
       try {
-        const serverUrl = store.get('serverUrl');
-        if (serverUrl && record.meter_number) {
-          const validation = await validateMeterReading(record.meter_number, record.current_kwh, serverUrl);
-          if (validation) {
-            record.validation = validation;
-          }
+        const { initCOS, batchUploadToCOS, isCosConfigured } = await import('../cos.js');
+        if (isCosConfigured()) {
+          const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+          initCOS({
+            bucket: settings.cosBucket || undefined,
+            region: settings.cosRegion || undefined,
+            secretId: settings.cosSecretId || undefined,
+            secretKey: settings.cosSecretKey || undefined,
+          });
+          const phoneNumber = settings.phoneNumber || store.get('cosConfig.phoneNumber') || 'default';
+          // 只上传 TXT 记录（不含图片），减少流量消耗
+          const recordWithoutImage = { ...record, imageData: null };
+          await batchUploadToCOS([recordWithoutImage], phoneNumber);
+          record._cosUploaded = true;
         }
-      } catch (e) { console.warn('服务端校验失败:', e); }
+      } catch (e) { console.warn('COS 自动上传失败:', e); }
 
       // 自动追加到本地 Excel
       try { appendToLocalExcel(record); } catch (e) { console.warn('Excel追加失败:', e); }

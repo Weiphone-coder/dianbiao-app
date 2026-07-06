@@ -108,37 +108,6 @@ async function handleResponse(resp) {
 /**
  * 构建多模态消息
  */
-/**
- * 调用服务端异常校验 API
- */
-export async function validateMeterReading(meterNumber, currentKwh, serverUrl) {
-  if (!serverUrl || !meterNumber) return null;
-  try {
-    const resp = await fetch(`${serverUrl}/api/validate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ meter_number: meterNumber, current_kwh: parseFloat(currentKwh) }),
-    });
-    if (!resp.ok) return null;
-    return await resp.json();
-  } catch (e) {
-    console.warn('校验API调用失败:', e.message);
-    return null;
-  }
-}
-
-/**
- * 上传 Excel 到服务端
- */
-export async function uploadExcelToServer(base64Data, filename, serverUrl) {
-  const resp = await fetch(`${serverUrl}/api/records/upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ excel_data: base64Data, filename }),
-  });
-  return resp.json();
-}
-
 export function buildMessages(imageBase64, prompt) {
   return [{
     role: 'user',

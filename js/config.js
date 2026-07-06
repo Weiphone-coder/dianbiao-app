@@ -81,6 +81,24 @@ export const PROVIDERS = {
   },
 };
 
+// COS 相关常量
+export const COS_UPLOAD_CONCURRENCY = 3;
+
+export const COS_PREFIX = {
+  DB: 'hewei/db/meter_data.db',
+  PENDING: 'hewei/pending',
+  PHOTOS: 'hewei/photos',
+  META: 'hewei/meta/sync_state.json',
+};
+
+export const COS_DEFAULTS = {
+  bucket: 'lhh-13983780145-1317291028',
+  region: 'ap-chongqing',
+  secretId: '',
+  secretKey: '',
+  phoneNumber: '',
+};
+
 export const DEFAULT_PROMPT = `请仔细分析这张电表图片，特别注意的是数字中小数点的位置；只提取能明确看到的信息。
 
 提取字段：

@@ -9,6 +9,7 @@ tasks.register<Copy>("copyWebAssets") {
         include("index.html", "manifest.json", "sw.js")
         include("css/**")
         include("js/**")
+        include("vendor/**")
         include("icon-*.png")
     }
     into("src/main/assets")
@@ -26,8 +27,8 @@ android {
         applicationId = "com.meter.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "3.0.0"
+        versionCode = 30001
+        versionName = "3.2.0"
 
         // Dev server URL — emulator uses 10.0.2.2 to reach host localhost
         buildConfigField("String", "DEV_SERVER_URL", "\"http://10.0.2.2:3000\"")

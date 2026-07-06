@@ -7,8 +7,10 @@ import { SORT_OPTIONS } from '../config.js';
 import { renderResultCard, renderResultDetail, renderEditForm, renderExportModal } from './result-card.js';
 import { showToast } from './toast.js';
 import { showModal, closeModal } from './modal.js';
-import { saveResults } from '../store.js';
-import { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getLocalExcelBase64, clearLocalExcel, getExcelRecordCount } from '../export.js';
+import { saveResults, getUnsyncedRecords, saveCosSyncState } from '../store.js';
+import { exportCSV, exportJSON, exportTXT, downloadLocalExcel, getExcelRecordCount } from '../export.js';
+import { initCOS, batchUploadToCOS, isCosConfigured } from '../cos.js';
+import { renderHistoryModal, initHistoryQuery } from './history.js';
 
 export function initResults() {
   // 搜索输入
@@ -39,40 +41,87 @@ export function initResults() {
     });
   }
 
-  // 上传按钮
-  const uploadBtn = document.getElementById('resultsUpload');
-  if (uploadBtn) {
-    uploadBtn.addEventListener('click', () => {
-      const base64 = getLocalExcelBase64();
-      if (!base64) { showToast('暂无 Excel 数据可上传'); return; }
-      const serverUrl = store.get('serverUrl') || '';
-      if (!serverUrl) { showToast('请先在设置中配置服务器地址'); return; }
+  // COS 上传按钮
+  const cosUploadBtn = document.getElementById('resultsCosUploadBtn');
+  if (cosUploadBtn) {
+    cosUploadBtn.addEventListener('click', async () => {
+      if (!isCosConfigured()) {
+        showToast('请先在设置中配置 COS（Bucket + SecretId/SecretKey）');
+        return;
+      }
 
-      uploadBtn.disabled = true;
-      uploadBtn.textContent = '⏳ 上传中...';
+      const records = getUnsyncedRecords();
+      if (!records.length) {
+        showToast('没有待上传的记录');
+        return;
+      }
 
-      fetch(`${serverUrl}/api/records/upload`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ excel_data: base64, filename: '电表识别记录.xlsx' }),
-      })
-        .then(resp => resp.json())
-        .then(data => {
-          if (data.ok) {
-            showToast(`上传成功！${data.count || ''} 条记录已同步`);
-          } else {
-            showToast(`上传失败: ${data.error || '未知错误'}`);
-          }
-        })
-        .catch(err => {
-          showToast(`上传失败: ${err.message}`);
-        })
-        .finally(() => {
-          uploadBtn.disabled = false;
-          uploadBtn.textContent = '☁ 上传';
+      cosUploadBtn.disabled = true;
+      const origText = cosUploadBtn.textContent;
+
+      try {
+        const settings = JSON.parse(localStorage.getItem('meterSettings') || '{}');
+        initCOS({
+          bucket: settings.cosBucket || undefined,
+          region: settings.cosRegion || undefined,
+          secretId: settings.cosSecretId || undefined,
+          secretKey: settings.cosSecretKey || undefined,
         });
+
+        const phoneNumber = settings.phoneNumber || 'unknown';
+
+        cosUploadBtn.textContent = '⏳ 上传中...';
+        const result = await batchUploadToCOS(records, phoneNumber, (cur, total) => {
+          cosUploadBtn.textContent = `⏳ ${cur}/${total}`;
+        });
+
+        showToast(`上传完成: ${result.success} 成功, ${result.failed} 失败`);
+
+        // 标记已上传
+        const syncState = store.get('cosSyncState') || { lastUploadTs: null, uploadedIds: [] };
+        syncState.uploadedIds = [...new Set([...syncState.uploadedIds, ...records.map(r => r.id)])];
+        syncState.lastUploadTs = new Date().toISOString();
+        saveCosSyncState(syncState);
+
+        _updateSyncBadge();
+      } catch (err) {
+        // 捕获详细错误信息用于调试
+        const errInfo = {
+          time: new Date().toISOString(),
+          message: err.message || String(err),
+          code: err.code || err.statusCode || '',
+          error: err.error || '',
+          stack: (err.stack || '').slice(0, 500),
+          cosBucket: settings.cosBucket || 'default',
+          cosRegion: settings.cosRegion || 'default',
+        };
+        try {
+          localStorage.setItem('_meter_cos_last_error', JSON.stringify(errInfo));
+        } catch (e) { /* ignore */ }
+        console.error('COS upload error:', errInfo);
+        showToast(`COS 上传失败: ${err.message}`);
+      } finally {
+        cosUploadBtn.disabled = false;
+        cosUploadBtn.textContent = origText;
+      }
     });
   }
+
+  // 历史查询按钮（COS + sql.js 离线查询，无需后端运行）
+  const historyBtn = document.getElementById('resultsHistoryBtn');
+  if (historyBtn) {
+    historyBtn.addEventListener('click', () => {
+      if (!isCosConfigured()) {
+        showToast('请先在设置中配置 COS（Bucket + SecretId/SecretKey）');
+        return;
+      }
+      showModal(renderHistoryModal());
+      setTimeout(() => initHistoryQuery(), 100);
+    });
+  }
+
+  // 更新 COS 同步状态徽章
+  _updateSyncBadge();
 
   // 导出按钮
   const exportBtn = document.getElementById('resultsExport');
@@ -223,6 +272,29 @@ window._confirmClearAll = function () {
   closeModal();
   showToast('已清空全部记录');
 };
+
+// ── COS 同步状态徽章 ──
+
+function _updateSyncBadge() {
+  const badge = document.getElementById('cosSyncBadge');
+  if (!badge) return;
+
+  if (!isCosConfigured()) {
+    badge.style.display = 'none';
+    return;
+  }
+
+  const unsynced = getUnsyncedRecords();
+  if (unsynced.length > 0) {
+    badge.textContent = `${unsynced.length} 条待上传`;
+    badge.style.display = '';
+    badge.style.color = 'var(--warn)';
+  } else {
+    badge.textContent = '☁ 已同步';
+    badge.style.display = '';
+    badge.style.color = 'var(--success)';
+  }
+}
 
 window._doExport = function (format) {
   closeModal();

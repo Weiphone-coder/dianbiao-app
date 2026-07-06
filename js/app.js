@@ -1,10 +1,10 @@
 // ============================================================
-//  app.js — v3.0 启动引导
+//  app.js — v3.1 启动引导
 // ============================================================
 
 import store from './state.js';
 import { DEFAULT_PROMPT, PROVIDERS } from './config.js';
-import { loadSettings, loadResults } from './store.js';
+import { loadSettings, loadResults, loadCosSyncState } from './store.js';
 import { applyTheme, toggleTheme } from './ui/theme.js';
 import { initModal, closeModal } from './ui/modal.js';
 import { initNav, switchPage } from './ui/nav.js';
@@ -12,6 +12,7 @@ import { initRecognize } from './ui/recognize.js';
 import { initResults } from './ui/results.js';
 import { initSettings } from './ui/settings.js';
 import { initReport } from './ui/report.js';
+import { initQuery } from './ui/query.js';
 import { showToast } from './ui/toast.js';
 
 // ── 初始化 ──
@@ -20,6 +21,7 @@ function init() {
   // 1. 加载持久化数据
   loadSettings();
   loadResults();
+  loadCosSyncState();
 
   // 2. 应用主题
   applyTheme();
@@ -66,6 +68,7 @@ window.closeModal = closeModal;
 // ── 启动 ──
 
 let _booted = false;
+let _queryInited = false;
 
 function boot() {
   if (_booted) return;
@@ -75,6 +78,11 @@ function boot() {
   document.querySelectorAll('.nav button[data-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       switchPage(btn.dataset.tab);
+      // 首次切换到查询页时初始化
+      if (btn.dataset.tab === 'query' && !_queryInited) {
+        _queryInited = true;
+        initQuery();
+      }
     });
   });
   init();
